@@ -140,6 +140,20 @@ class PowerFanController:
             raise HardwareUnsupportedError(
                 f"Mode '{mode}' ({target}) not in available choices: {choices}"
             )
+
+        if target != "custom":
+            ext = find_ext_module()
+            cur_mode, _, _ = self.get_thermal_mode()
+            fs_path = ext / "fan_full_speed" if ext else None
+            if fs_path and fs_path.exists():
+                if read_int(fs_path) == 1 or cur_mode == "custom":
+                    if cur_mode != "custom" and "custom" in choices:
+                        write_text(self._profile_file(), "custom")
+                    try:
+                        write_text(fs_path, "0")
+                    except Exception:
+                        pass
+
         write_text(self._profile_file(), target)
         return KERNEL_TO_FRIENDLY.get(target, target)
 
@@ -259,14 +273,22 @@ class PowerFanController:
     def set_fans_auto(self) -> None:
         hw = find_hwmon("lenovo_wmi_other")
         ext = find_ext_module()
-        if ext and (ext / "fan_full_speed").exists():
-            try:
-                if read_int(ext / "fan_full_speed") == 1:
+        cur_mode, raw_mode, choices = self.get_thermal_mode()
+        if ext:
+            if cur_mode != "custom" and "custom" in choices:
+                write_text(self._profile_file(), "custom")
+            if (ext / "fan_full_speed").exists():
+                try:
                     write_text(ext / "fan_full_speed", "0")
-            except Exception:
-                pass
-        if ext and (ext / "fan_table").exists():
-            write_text(ext / "fan_table", "auto")
+                except Exception:
+                    pass
+            if (ext / "fan_table").exists():
+                write_text(ext / "fan_table", "auto")
+            if cur_mode != "custom" and raw_mode and raw_mode != "custom":
+                try:
+                    write_text(self._profile_file(), raw_mode)
+                except Exception:
+                    pass
         if hw:
             for idx in (1, 2, 3):
                 p = hw / f"fan{idx}_target"
@@ -289,11 +311,17 @@ class PowerFanController:
             raise HardwareUnsupportedError(
                 "legion_wmi_ext kernel module not loaded. Run scripts/install-system.sh to unlock Fan Full Speed."
             )
+        cur_mode, raw_mode, choices = self.get_thermal_mode()
         if enabled:
-            cur_mode, _, choices = self.get_thermal_mode()
             if cur_mode != "custom" and "custom" in choices:
-                self.set_thermal_mode("custom")
-        write_text(ext / "fan_full_speed", "1" if enabled else "0")
+                write_text(self._profile_file(), "custom")
+            write_text(ext / "fan_full_speed", "1")
+        else:
+            if cur_mode != "custom" and "custom" in choices:
+                write_text(self._profile_file(), "custom")
+            write_text(ext / "fan_full_speed", "0")
+            if cur_mode != "custom" and raw_mode and raw_mode != "custom":
+                write_text(self._profile_file(), raw_mode)
 
     def get_cpu_limits(self) -> dict[str, PowerLimitAttr]:
         attrs_dir = find_lenovo_fw_attrs()

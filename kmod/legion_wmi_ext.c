@@ -268,17 +268,17 @@ static ssize_t _name##_store(struct kobject *kobj, struct kobj_attribute *attr,	
 }										\
 static struct kobj_attribute attr_##_name = __ATTR_RW(_name)
 
-/* Fan Full Speed: LENOVO_FAN_METHOD (1/2) + LENOVO_OTHER_METHOD (0x04020000) */
+/* Fan Full Speed: LENOVO_OTHER_METHOD (0x04020000) first + LENOVO_FAN_METHOD (1/2) */
 static ssize_t fan_full_speed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	u32 val = 0;
 	int ret;
 
-	ret = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_GET_FULLSPEED, NULL, 0, &val);
+	ret = other_get_feature(CAP_FAN_FULL_SPEED, &val);
 	if (ret == 0)
 		return sysfs_emit(buf, "%u\n", val);
 
-	ret = other_get_feature(CAP_FAN_FULL_SPEED, &val);
+	ret = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_GET_FULLSPEED, NULL, 0, &val);
 	if (ret)
 		return ret;
 	return sysfs_emit(buf, "%u\n", val);
@@ -288,19 +288,23 @@ static ssize_t fan_full_speed_store(struct kobject *kobj, struct kobj_attribute 
 				    const char *buf, size_t count)
 {
 	struct wmi_args_2u32 args2 = { .arg0 = 0, .arg1 = 0 };
-	u32 val;
+	u32 val, prev_mode = 0;
 	int ret1, ret2;
 
 	if (kstrtou32(buf, 0, &val) || val > 1)
 		return -EINVAL;
 
-	if (val == 1)
-		ensure_custom_mode();
+	gz_get(GZ_GET_SMARTFAN_MODE, &prev_mode);
+	ensure_custom_mode();
 
 	args2.arg0 = val;
 	ret1 = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_SET_FULLSPEED,
 			    &args2, sizeof(args2), NULL);
 	ret2 = other_set_feature(CAP_FAN_FULL_SPEED, val);
+
+	if (val == 0 && prev_mode != 0 && prev_mode != 0xFFU)
+		gz_set(GZ_SET_SMARTFAN_MODE, prev_mode);
+
 	if (ret1 && ret2)
 		return ret1;
 	return count;
@@ -324,6 +328,8 @@ static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr
 	char kbuf[128];
 	char *p, *tok;
 	u16 steps[10];
+	u32 fstm_mode = 0;
+	bool is_auto = false;
 	int n = 0;
 	int i, ret;
 	struct wmi_args_2u32 fs_off = { .arg0 = 0, .arg1 = 0 };
@@ -342,6 +348,7 @@ static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr
 	}
 
 	if (strcmp(p, "auto") == 0 || strcmp(p, "reset") == 0 || strcmp(p, "0") == 0) {
+		is_auto = true;
 		for (i = 0; i < 10; i++)
 			steps[i] = (u16)(i + 1);
 	} else {
@@ -373,7 +380,12 @@ static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr
 
 	BUILD_BUG_ON(sizeof(tbl) != 64);
 	memset(&tbl, 0, sizeof(tbl));
-	tbl.fstm = 1;
+	if (is_auto) {
+		tbl.fstm = 1;
+	} else {
+		other_get_feature(0x02080000U, &fstm_mode);
+		tbl.fstm = fstm_mode ? (u8)fstm_mode : 0xFFU;
+	}
 	tbl.fsid = 1;
 	tbl.fstl = 10;
 	for (i = 0; i < 10; i++)
