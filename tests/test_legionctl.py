@@ -572,6 +572,114 @@ class NvidiaDriverTests(unittest.TestCase):
                 self.assertEqual(mock_policy.call_count, 2)
                 self.assertEqual(mock_held.call_count, 2)
 
+    def test_install_or_update_short_circuits_when_reboot_pending(self) -> None:
+        from legionctl.core.nvidia_driver import DriverBranch, SafeModeState
+
+        ctl = NvidiaDriverController()
+        fake_branch = DriverBranch.from_dict(
+            {
+                "branch": "620-open",
+                "package": "nvidia-driver-620-open",
+                "is_open": True,
+                "recommended": True,
+                "compatible": True,
+                "installed": True,
+                "installed_version": "620.73.04-0ubuntu0.26.04.1",
+                "candidate_version": "620.73.04-0ubuntu0.26.04.1",
+            }
+        )
+        with mock.patch("legionctl.core.nvidia_driver.os.geteuid", return_value=0), mock.patch(
+            "legionctl.core.nvidia_driver.shutil.which", return_value="/usr/bin/apt-get"
+        ), mock.patch(
+            "legionctl.core.nvidia_driver._stream_cmd", return_value=(0, "")
+        ), mock.patch(
+            "legionctl.core.nvidia_driver._stream_apt_cmd"
+        ) as mock_apt_stream, mock.patch(
+            "legionctl.core.nvidia_driver._run_cmd",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="nvidia-driver-620-open:\n  Installed: 620.73.04-0ubuntu0.26.04.1\n  Candidate: 620.73.04-0ubuntu0.26.04.1\n  Version table:\n *** 620.73.04-0ubuntu0.26.04.1 500\n",
+                stderr="",
+            ),
+        ), mock.patch.object(
+            ctl, "_get_installed_nvidia_packages", return_value={"nvidia-driver-620-open": "620.73.04-0ubuntu0.26.04.1"}
+        ), mock.patch.object(
+            ctl, "_detect_installed_driver_pkg", return_value=("nvidia-driver-620-open", "620-open", "620.73.04-0ubuntu0.26.04.1")
+        ), mock.patch.object(
+            ctl, "list_branches", return_value=[fake_branch]
+        ), mock.patch.object(
+            ctl, "requires_open_kernel", return_value=True
+        ), mock.patch.object(
+            ctl, "_read_proc_version", return_value=("595.112.07", "open")
+        ), mock.patch.object(
+            ctl, "get_safe_mode_state", return_value=SafeModeState(safe_mode_active=False, pending_verification={"target_package": "nvidia-driver-620-open"})
+        ), mock.patch.object(
+            ctl, "_get_held_nvidia_packages", return_value=[]
+        ):
+            logs: list[str] = []
+            progs: list[dict] = []
+            res = ctl.install_or_update(log_cb=logs.append, progress_cb=progs.append)
+            self.assertEqual(mock_apt_stream.call_count, 0)
+            self.assertTrue(res["already_up_to_date"])
+            self.assertTrue(res["reboot_required"])
+            self.assertTrue(any("reboot required" in line.lower() for line in logs))
+            self.assertEqual(progs[-1]["percent"], 100.0)
+
+    def test_tui_update_button_reboot_required_check(self) -> None:
+        from legionctl.core.nvidia_driver import NvidiaDriverStatus, SafeModeState
+        from legionctl.tui import LegionTUI
+
+        dummy_snap = DaemonClientRpcTests()._dummy_snapshot()
+        scr = mock.MagicMock()
+        scr.getmaxyx.return_value = (30, 120)
+
+        with mock.patch("legionctl.tui.LegionClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.get_snapshot.return_value = dummy_snap
+            cli.daemon_available.return_value = True
+            cli.run_nvidia_job.return_value = {"job_id": "j123", "state": "running", "action": "update", "percent": 0.0}
+
+            tui = LegionTUI(scr)
+            tui.tab = 5
+            tui.nv_status = NvidiaDriverStatus.from_dict(
+                {
+                    "installed_package": "nvidia-driver-620-open",
+                    "installed_branch": "620-open",
+                    "installed_version": "620.73.04-0ubuntu0.26.04.1",
+                    "loaded_version": "595.112.07",
+                    "update_available": False,
+                    "reboot_required": True,
+                }
+            )
+            items = tui._items_for_tab()
+            drv_item = next(item for item in items if item[2] == ("nv_update", None))
+            self.assertEqual(drv_item[1], "[Installed — REBOOT REQUIRED]")
+
+            # Case 1: reboot pending -> alerts user via status_msg + modal, does NOT start APT job
+            tui._execute(("nv_update", None), 0)
+            self.assertEqual(cli.run_nvidia_job.call_count, 0)
+            self.assertIn("REBOOT REQUIRED", tui.status_msg)
+            self.assertIsNotNone(tui._modal_alert)
+            with mock.patch("legionctl.tui.curses.color_pair", return_value=0):
+                tui._draw()
+            self.assertTrue(scr.addstr.called)
+
+            # Case 2: update available & no reboot pending -> starts update job
+            tui._modal_alert = None
+            tui.nv_status = NvidiaDriverStatus.from_dict(
+                {
+                    "installed_package": "nvidia-driver-595-open",
+                    "installed_branch": "595-open",
+                    "installed_version": "595.112.07",
+                    "loaded_version": "595.112.07",
+                    "candidate_version": "595.120.00",
+                    "update_available": True,
+                    "reboot_required": False,
+                }
+            )
+            tui._execute(("nv_update", None), 0)
+            cli.run_nvidia_job.assert_called_once_with("update", {"latest": False}, wait=False)
+
 
 class CliSmokeTests(unittest.TestCase):
     def test_new_cli_commands_help_and_json_status(self) -> None:
@@ -607,6 +715,26 @@ class CliSmokeTests(unittest.TestCase):
             payload = json.loads(res.output)
             self.assertEqual(payload["bios_version"], "RGCN34WW")
             self.assertIn("last_curve_targets", payload)
+
+        from legionctl.core.nvidia_driver import NvidiaDriverStatus, SafeModeState
+
+        reboot_st = NvidiaDriverStatus.from_dict(
+            {
+                "installed_package": "nvidia-driver-620-open",
+                "installed_branch": "620-open",
+                "installed_version": "620.73.04-0ubuntu0.26.04.1",
+                "loaded_version": "595.112.07",
+                "update_available": False,
+                "reboot_required": True,
+            }
+        )
+        with mock.patch("legionctl.cli.LegionClient.get_nvidia_status", return_value=reboot_st), mock.patch(
+            "legionctl.cli.LegionClient.run_nvidia_job"
+        ) as mock_job:
+            res = runner.invoke(cli_main, ["--no-update", "nvidia", "update"])
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(mock_job.call_count, 0)
+            self.assertIn("reboot", res.output.lower())
 
 
 if __name__ == "__main__":

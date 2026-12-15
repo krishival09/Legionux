@@ -1505,6 +1505,42 @@ class NvidiaDriverController:
             )
 
         target_label = f"{resolved_branch} ({target_version or cand_ver or 'latest'})"
+        effective_ver = target_version or cand_ver
+        loaded_ver, _ = self._read_proc_version()
+        sm_now = self.get_safe_mode_state()
+        needs_reboot = bool(
+            (loaded_ver and cur_ver and not cur_ver.startswith(loaded_ver))
+            or sm_now.pending_verification is not None
+        )
+        if cur_pkg == target_pkg and effective_ver and cur_ver == effective_ver and not sm_now.safe_mode_active:
+            if hold_after:
+                self.set_hold(True)
+            msg = (
+                f"{cur_pkg} ({cur_ver}) is already installed — system reboot required to apply it."
+                if needs_reboot
+                else f"{cur_pkg} ({cur_ver}) is already up to date."
+            )
+            if log_cb:
+                log_cb(msg)
+            _emit_progress(
+                progress_cb,
+                phase="Update already installed (reboot required)" if needs_reboot else "Already up to date",
+                percent=100.0,
+                installed_driver=installed_label,
+                target_driver=target_label,
+            )
+            self.invalidate_cache()
+            return {
+                "package": cur_pkg,
+                "branch": cur_branch or resolved_branch,
+                "version": cur_ver,
+                "previous_package": cur_pkg,
+                "previous_version": cur_ver,
+                "already_up_to_date": True,
+                "reboot_required": needs_reboot,
+                "held": hold_after or bool(self._get_held_nvidia_packages()),
+            }
+
         _emit_progress(
             progress_cb,
             phase="Simulating dependencies",

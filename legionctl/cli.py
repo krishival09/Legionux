@@ -643,12 +643,23 @@ def nv_job(watch: bool, as_json: bool) -> None:
 @nvidia_grp.command("update")
 @click.option("--latest", is_flag=True, help="Upgrade to the newest compatible Ubuntu -open branch.")
 @click.option("--hold", "hold_after", is_flag=True, help="Pin driver packages via apt-mark hold after update.")
+@click.option("--force", is_flag=True, help="Run APT update check even if an installed update is awaiting reboot.")
 @click.option("--verbose", is_flag=True, help="Stream raw APT/dpkg log lines alongside the progress bar.")
-def nv_update(latest: bool, hold_after: bool, verbose: bool) -> None:
+def nv_update(latest: bool, hold_after: bool, force: bool, verbose: bool) -> None:
     """Update NVIDIA driver from Ubuntu's official repositories (with pre-change snapshot)."""
     client = LegionClient()
 
     def _do() -> None:
+        if not force and not latest:
+            st = client.get_nvidia_status(fast=True)
+            if st.reboot_required and not st.update_available:
+                console.print(
+                    f"[bold yellow]NVIDIA driver update ({st.installed_package} {st.installed_version}) "
+                    f"is already installed and needs a system reboot.[/] Please reboot Ubuntu to activate it "
+                    f"(or pass --force to re-check APT)."
+                )
+                return
+
         res = _run_nvidia_job_with_progress(
             client,
             "update",
@@ -657,10 +668,20 @@ def nv_update(latest: bool, hold_after: bool, verbose: bool) -> None:
             verbose=verbose,
         )
         out = res.get("result") or {}
-        console.print(
-            f"[bold green]NVIDIA driver updated:[/] {out.get('package')} ({out.get('version')}) "
-            f"— reboot required to load updated kernel module."
-        )
+        if out.get("already_up_to_date") and out.get("reboot_required"):
+            console.print(
+                f"[bold yellow]NVIDIA driver ({out.get('package')} {out.get('version')}) "
+                f"is already installed and needs a system reboot.[/] Please reboot Ubuntu to activate it."
+            )
+        elif out.get("already_up_to_date"):
+            console.print(
+                f"[bold green]NVIDIA driver is already up to date:[/] {out.get('package')} ({out.get('version')})."
+            )
+        else:
+            console.print(
+                f"[bold green]NVIDIA driver updated:[/] {out.get('package')} ({out.get('version')}) "
+                f"— reboot required to load updated kernel module."
+            )
 
     _run_action(_do)
 

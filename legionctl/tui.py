@@ -45,8 +45,27 @@ class LegionTUI:
         self.nv_status: NvidiaDriverStatus | None = None
         self.nv_job: dict[str, Any] | None = None
         self._nv_job_id: str | None = None
+        self._modal_alert: tuple[str, list[str]] | None = None
         self._force_nv_refresh = True
         self._last_refresh = time.monotonic()
+
+    def _set_modal(self, title: str, lines: list[str]) -> None:
+        self._modal_alert = (title, list(lines))
+
+    @staticmethod
+    def _is_update_reboot_pending(nv: NvidiaDriverStatus | None, nv_job: dict[str, Any] | None) -> bool:
+        if nv and nv.update_available:
+            return False
+        if nv is not None and nv.reboot_required:
+            return True
+        if (
+            nv_job
+            and nv_job.get("state") == "ok"
+            and nv_job.get("action") in ("update", "install", "rollback")
+            and bool((nv_job.get("result") or {}).get("reboot_required"))
+        ):
+            return True
+        return False
 
     def _refresh_nvidia(self) -> None:
         with self._lock:
@@ -99,9 +118,47 @@ class LegionTUI:
                             self._nv_job_id = None
                             if was_tracking:
                                 self._force_nv_refresh = True
-                                self._set_msg(
-                                    f"NVIDIA {jst.get('action')} finished cleanly (reboot if kernel/modprobe changed)."
-                                )
+                                act = jst.get("action")
+                                res = jst.get("result") or {}
+                                if act in ("update", "install", "rollback"):
+                                    drv_name = (
+                                        f"{res.get('branch') or res.get('package') or 'NVIDIA driver'} "
+                                        f"({res.get('version') or 'latest'})"
+                                    )
+                                    if res.get("already_up_to_date") and res.get("reboot_required"):
+                                        self._set_msg(
+                                            f"Update already installed: {drv_name} — REBOOT REQUIRED to apply."
+                                        )
+                                        self._set_modal(
+                                            "REBOOT REQUIRED",
+                                            [
+                                                f"{drv_name} is already installed.",
+                                                "Please reboot Ubuntu to finish loading the updated driver.",
+                                                "",
+                                                "[Press Enter, Space, or Esc to close]",
+                                            ],
+                                        )
+                                    elif res.get("already_up_to_date"):
+                                        self._set_msg(
+                                            f"{drv_name} is already the newest version (no reboot needed)."
+                                        )
+                                    else:
+                                        self._set_msg(
+                                            f"Installed {drv_name} — REBOOT REQUIRED to activate updated driver."
+                                        )
+                                        self._set_modal(
+                                            "UPDATE INSTALLED — REBOOT REQUIRED",
+                                            [
+                                                f"Installed {drv_name}.",
+                                                "Please reboot Ubuntu to activate the updated kernel module.",
+                                                "",
+                                                "[Press Enter, Space, or Esc to close]",
+                                            ],
+                                        )
+                                else:
+                                    self._set_msg(
+                                        f"NVIDIA {act} finished cleanly (reboot if kernel/modprobe changed)."
+                                    )
                         elif jstate == "failed":
                             was_tracking = bool(self._nv_job_id or prev_running)
                             self.nv_job = jst
@@ -267,6 +324,7 @@ class LegionTUI:
 
         with self._lock:
             nv = self.nv_status
+            nv_job = self.nv_job
         if nv is None:
             return [("NVIDIA Driver Info", "Loading in background...", ("nv_refresh", None))]
 
@@ -278,6 +336,15 @@ class LegionTUI:
         rebar_cfg = mp.enable_rebar if mp.enable_rebar is not None else bool(nv.live_params.get("EnableResizableBar", 0))
         vram_cfg = mp.preserve_vram if mp.preserve_vram is not None else bool(nv.live_params.get("PreserveVideoMemoryAllocations", 1))
         clk_s = "Unlocked" if not gpu.gpu_clock_mhz else f"Now {gpu.gpu_clock_mhz} MHz"
+
+        if nv_job and nv_job.get("state") == "running":
+            upd_label = "[Job in progress...]"
+        elif nv.update_available:
+            upd_label = f"[Update -> {nv.candidate_version or nv.latest_branch}]"
+        elif self._is_update_reboot_pending(nv, nv_job):
+            upd_label = "[Installed — REBOOT REQUIRED]"
+        else:
+            upd_label = "[Up to date — Enter to check]"
 
         return [
             (
@@ -292,7 +359,7 @@ class LegionTUI:
             ),
             (
                 f"Driver ({nv.installed_branch or 'none'} | {nv.installed_version or '?'})",
-                f"[Update -> {nv.candidate_version or nv.latest_branch}]" if nv.update_available else "[Enter to update]",
+                upd_label,
                 ("nv_update", None),
             ),
             (
@@ -499,13 +566,47 @@ class LegionTUI:
                 self._wake_evt.set()
                 self._set_msg(f"Started {act}...")
             elif kind == "nv_update":
+                if delta != 0:
+                    self._set_msg("Press Enter to check or install NVIDIA driver updates.")
+                    return
+                with self._lock:
+                    nv = self.nv_status
+                    nv_job = self.nv_job
+                    running_id = self._nv_job_id
+                if running_id or (nv_job and nv_job.get("state") == "running"):
+                    self._set_msg("An NVIDIA driver job is already running — check the progress bar above.", err=True)
+                    return
+                if self._is_update_reboot_pending(nv, nv_job):
+                    drv_s = (
+                        f"{(nv.installed_branch or nv.installed_package) if nv else 'NVIDIA driver'} "
+                        f"({nv.installed_version if nv and nv.installed_version else 'installed'})"
+                    )
+                    if nv and nv.loaded_version and nv.installed_version and not nv.installed_version.startswith(nv.loaded_version):
+                        loaded_detail = f"Currently loaded kernel module: {nv.loaded_version}"
+                    else:
+                        loaded_detail = "Driver update is installed and awaiting boot verification."
+                    self._set_msg(f"Update already installed ({drv_s}) — REBOOT REQUIRED to apply changes.")
+                    self._set_modal(
+                        "UPDATE INSTALLED — REBOOT REQUIRED",
+                        [
+                            f"NVIDIA driver {drv_s} is already installed.",
+                            loaded_detail,
+                            "Please reboot your system to finish applying the update.",
+                            "",
+                            "[Press Enter, Space, or Esc to close]",
+                        ],
+                    )
+                    return
                 job = self.client.run_nvidia_job("update", {"latest": False}, wait=False)
                 with self._lock:
                     self._nv_job_id = job.get("job_id")
                     self.nv_job = job
                 self._wake_evt.set()
-                self._set_msg("Started Ubuntu NVIDIA driver update job...")
+                self._set_msg("Checking / updating NVIDIA driver from Ubuntu repos...")
             elif kind == "nv_rollback":
+                if delta != 0:
+                    self._set_msg("Press Enter to roll back NVIDIA driver.")
+                    return
                 job = self.client.run_nvidia_job("rollback", {}, wait=False)
                 with self._lock:
                     self._nv_job_id = job.get("job_id")
@@ -597,6 +698,7 @@ class LegionTUI:
             daemon_up = self.daemon_up
             nv = self.nv_status
             nv_job = dict(self.nv_job) if self.nv_job else None
+            modal = self._modal_alert
             status_msg = self.status_msg
             status_is_err = self.status_is_err
 
@@ -608,6 +710,8 @@ class LegionTUI:
             drv_tag = "SAFE-MODE(iGPU)"
         elif nv and nv.installed_branch:
             drv_tag = f"{nv.installed_branch} {nv.loaded_version or nv.installed_version or ''}".strip()
+            if nv.reboot_required:
+                drv_tag += " [REBOOT REQ]"
         elif nv is None:
             drv_tag = "loading..."
         else:
@@ -680,6 +784,30 @@ class LegionTUI:
         # Footer / status bar
         self._safe_add(h - 2, 1, "─" * max(1, w - 3), curses.A_DIM)
         self._safe_add(h - 1, 2, status_msg, c_err if status_is_err else c_ok)
+
+        # Centered modal popup (e.g. reboot required notice)
+        if modal is not None and h >= 10 and w >= 36:
+            m_title, m_lines = modal
+            content_w = max([len(m_title) + 4, *(len(line) for line in m_lines)], default=30)
+            box_w = min(w - 4, max(34, content_w + 4))
+            box_h = min(h - 4, len(m_lines) + 4)
+            top = max(1, (h - box_h) // 2)
+            left = max(1, (w - box_w) // 2)
+            inner_w = box_w - 2
+            m_attr = c_warn | curses.A_BOLD
+            self._safe_add(top, left, "┌" + "─" * inner_w + "┐", m_attr)
+            hdr_txt = f" {m_title} ".center(inner_w, "─")
+            self._safe_add(top + 1, left, "│" + hdr_txt[:inner_w] + "│", m_attr)
+            max_body = box_h - 3
+            for row_i in range(max_body):
+                txt = m_lines[row_i] if row_i < len(m_lines) else ""
+                padded = f" {txt}".ljust(inner_w)[:inner_w]
+                line_attr = c_hdr if row_i == len(m_lines) - 1 and txt.startswith("[") else 0
+                self._safe_add(top + 2 + row_i, left, "│", m_attr)
+                self._safe_add(top + 2 + row_i, left + 1, padded, line_attr)
+                self._safe_add(top + 2 + row_i, left + 1 + inner_w, "│", m_attr)
+            self._safe_add(top + box_h - 1, left, "└" + "─" * inner_w + "┘", m_attr)
+
         self.scr.refresh()
 
     def run(self) -> None:
@@ -701,6 +829,10 @@ class LegionTUI:
                 self._draw()
                 ch = self.scr.getch()
                 if ch == -1:
+                    continue
+                if self._modal_alert is not None:
+                    if ch in (10, 13, curses.KEY_ENTER, ord(" "), 27, ord("q"), ord("Q")):
+                        self._modal_alert = None
                     continue
                 if ch in (ord("q"), ord("Q"), 27):
                     break
