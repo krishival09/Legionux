@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +59,260 @@ _FATAL_KERNEL_PATTERNS = (
 )
 
 LogCallback = Callable[[str], None] | None
+ProgressCallback = Callable[[dict[str, Any]], None] | None
+
+_SIZE_UNITS = {
+    "B": 1,
+    "KB": 1000,
+    "K": 1024,
+    "MB": 1000 * 1000,
+    "M": 1024 * 1024,
+    "GB": 1000 * 1000 * 1000,
+    "G": 1024 * 1024 * 1024,
+    "MIB": 1024 * 1024,
+    "KIB": 1024,
+    "GIB": 1024 * 1024 * 1024,
+}
+
+
+def _parse_size_bytes(val_str: str, unit: str) -> int:
+    try:
+        num = float(val_str.replace(",", "."))
+    except ValueError:
+        return 0
+    mult = _SIZE_UNITS.get(unit.strip().upper(), 1)
+    return max(0, int(num * mult))
+
+
+def _format_bytes(n: int) -> str:
+    if n <= 0:
+        return "0 B"
+    if n >= 1000 * 1000 * 1000:
+        return f"{n / (1000 * 1000 * 1000):.2f} GB"
+    if n >= 1000 * 1000:
+        return f"{n / (1000 * 1000):.1f} MB"
+    if n >= 1000:
+        return f"{n / 1000:.0f} KB"
+    return f"{n} B"
+
+
+def _emit_progress(progress_cb: ProgressCallback, **fields: Any) -> None:
+    if progress_cb:
+        progress_cb(dict(fields))
+
+
+def _parse_apt_progress_line(
+    line: str,
+    state: dict[str, Any],
+    *,
+    stage_start: float = 15.0,
+    stage_end: float = 88.0,
+) -> dict[str, Any] | None:
+    """Parse APT::Status-Fd (dlstatus/pmstatus) and apt-get stdout progress lines."""
+    s = line.strip()
+    if not s:
+        return None
+
+    dl_end = stage_start + (stage_end - stage_start) * 0.55
+
+    # 1. APT::Status-Fd dlstatus:<pkg>:<pct>:<desc>
+    if s.startswith("dlstatus:"):
+        parts = s.split(":", 3)
+        if len(parts) >= 4:
+            try:
+                pct = max(0.0, min(100.0, float(parts[2])))
+            except ValueError:
+                pct = 0.0
+            desc = parts[3].strip()
+            overall = stage_start + (pct / 100.0) * (dl_end - stage_start)
+            state["percent"] = round(max(float(state.get("percent", 0.0)), overall), 1)
+            state["phase"] = "Downloading packages"
+            state["detail"] = desc
+            m_spd = re.search(r"\(([^)]+/s)\)", desc)
+            if m_spd:
+                state["download_speed_text"] = m_spd.group(1)
+            total = int(state.get("download_total_bytes") or 0)
+            if total > 0:
+                est_done = int((pct / 100.0) * total)
+                if est_done > int(state.get("download_done_bytes") or 0):
+                    state["download_done_bytes"] = est_done
+                done_b = int(state.get("download_done_bytes") or 0)
+                spd = f" @ {state['download_speed_text']}" if state.get("download_speed_text") else ""
+                state["download_text"] = f"{_format_bytes(done_b)} / {_format_bytes(total)} ({pct:.0f}%{spd})"
+            else:
+                state["download_text"] = desc
+            return dict(state)
+
+    # 2. APT::Status-Fd pmstatus:<pkg>:<pct>:<desc>
+    if s.startswith("pmstatus:"):
+        parts = s.split(":", 3)
+        if len(parts) >= 4:
+            pkg = parts[1].strip()
+            try:
+                pct = max(0.0, min(100.0, float(parts[2])))
+            except ValueError:
+                pct = 0.0
+            desc = parts[3].strip()
+            overall = dl_end + (pct / 100.0) * (stage_end - dl_end)
+            state["percent"] = round(max(float(state.get("percent", 0.0)), overall), 1)
+            state["phase"] = "Installing & configuring packages"
+            state["current_item"] = pkg
+            state["detail"] = desc
+            return dict(state)
+
+    # 3. apt stdout: Need to get [done/]total MB of archives
+    m_need = re.search(r"Need to get\s+(?:([\d.,]+)\s*([kKMGT]?i?B)/)?([\d.,]+)\s*([kKMGT]?i?B)\s+of archives", s)
+    if m_need:
+        total_b = _parse_size_bytes(m_need.group(3), m_need.group(4))
+        done_b = _parse_size_bytes(m_need.group(1), m_need.group(2)) if m_need.group(1) else 0
+        state["download_total_bytes"] = total_b
+        state["download_done_bytes"] = max(int(state.get("download_done_bytes") or 0), done_b)
+        state["phase"] = "Downloading packages"
+        state["download_text"] = f"{_format_bytes(state['download_done_bytes'])} / {_format_bytes(total_b)}"
+        return dict(state)
+
+    # 4. apt stdout: Get:3 http://... pkg amd64 ver [42.5 MB]
+    m_get = re.match(r"^Get:\d+\s+\S+\s+\S+\s+([^\s]+)(?:.*\[([\d.,]+)\s*([kKMGT]?i?B)\])?", s)
+    if m_get:
+        pkg = m_get.group(1)
+        size_b = _parse_size_bytes(m_get.group(2), m_get.group(3)) if m_get.group(2) else 0
+        state["download_items_done"] = int(state.get("download_items_done") or 0) + 1
+        state["download_done_bytes"] = int(state.get("download_done_bytes") or 0) + size_b
+        state["phase"] = "Downloading packages"
+        state["current_item"] = pkg
+        total = int(state.get("download_total_bytes") or 0)
+        done = int(state["download_done_bytes"])
+        if total > 0:
+            pct_dl = min(100.0, (done / total) * 100.0)
+            overall = stage_start + (pct_dl / 100.0) * (dl_end - stage_start)
+            state["percent"] = round(max(float(state.get("percent", 0.0)), overall), 1)
+            state["download_text"] = f"{_format_bytes(done)} / {_format_bytes(total)} ({state['download_items_done']} pkgs)"
+        else:
+            state["download_text"] = f"{_format_bytes(done)} ({state['download_items_done']} pkgs)"
+        return dict(state)
+
+    # 5. apt stdout: Fetched 184 MB in 12s (15.3 MB/s)
+    m_fet = re.search(r"Fetched\s+([\d.,]+)\s*([kKMGT]?i?B)\s+in\s+\S+(?:\s+\(([^)]+/s)\))?", s)
+    if m_fet:
+        done_b = _parse_size_bytes(m_fet.group(1), m_fet.group(2))
+        spd = m_fet.group(3)
+        state["download_done_bytes"] = max(int(state.get("download_done_bytes") or 0), done_b)
+        if not state.get("download_total_bytes"):
+            state["download_total_bytes"] = state["download_done_bytes"]
+        if spd:
+            state["download_speed_text"] = spd
+        state["percent"] = round(max(float(state.get("percent", 0.0)), dl_end), 1)
+        state["phase"] = "Preparing installation"
+        spd_suffix = f" @ {spd}" if spd else ""
+        state["download_text"] = f"Downloaded {_format_bytes(state['download_done_bytes'])}{spd_suffix}"
+        return dict(state)
+
+    # 6. dpkg stdout: Unpacking / Setting up / update-initramfs
+    m_pkg = re.match(r"^(?:Unpacking|Setting up)\s+([^\s:(]+)", s)
+    if m_pkg:
+        state["phase"] = "Installing packages"
+        state["current_item"] = m_pkg.group(1)
+        state["detail"] = s
+        return dict(state)
+
+    if s.startswith("update-initramfs:"):
+        state["phase"] = "Updating initramfs"
+        state["detail"] = s
+        state["percent"] = round(max(float(state.get("percent", 0.0)), stage_end - 2.0), 1)
+        return dict(state)
+
+    return None
+
+
+def _stream_apt_cmd(
+    cmd: list[str],
+    *,
+    log_cb: LogCallback = None,
+    progress_cb: ProgressCallback = None,
+    stage_start: float = 15.0,
+    stage_end: float = 88.0,
+    env: dict[str, str] | None = None,
+    timeout: int = 900,
+) -> tuple[int, str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+
+    state: dict[str, Any] = {
+        "percent": stage_start,
+        "download_done_bytes": 0,
+        "download_total_bytes": 0,
+        "download_items_done": 0,
+    }
+    state_lock = threading.Lock()
+    r_fd: int | None = None
+    w_fd: int | None = None
+    actual_cmd = list(cmd)
+    pass_fds: tuple[int, ...] = ()
+    status_thread: threading.Thread | None = None
+
+    if progress_cb and actual_cmd and actual_cmd[0] == "apt-get":
+        r_fd, w_fd = os.pipe()
+        actual_cmd = [actual_cmd[0], "-o", f"APT::Status-Fd={w_fd}", *actual_cmd[1:]]
+        pass_fds = (w_fd,)
+
+    try:
+        proc = subprocess.Popen(
+            actual_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=merged_env,
+            bufsize=1,
+            pass_fds=pass_fds,
+        )
+    except Exception:
+        if w_fd is not None:
+            os.close(w_fd)
+        if r_fd is not None:
+            os.close(r_fd)
+        raise
+    if w_fd is not None:
+        os.close(w_fd)
+        w_fd = None
+
+    def _handle_line(raw_line: str, is_status: bool) -> None:
+        if not progress_cb:
+            return
+        with state_lock:
+            snap = _parse_apt_progress_line(
+                raw_line, state, stage_start=stage_start, stage_end=stage_end
+            )
+        if snap:
+            progress_cb(snap)
+
+    if r_fd is not None:
+        def _read_status() -> None:
+            with os.fdopen(r_fd, "r", encoding="utf-8", errors="replace") as sf:
+                for line in sf:
+                    _handle_line(line, True)
+
+        status_thread = threading.Thread(target=_read_status, daemon=True)
+        status_thread.start()
+
+    lines: list[str] = []
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            s = line.rstrip("\n")
+            lines.append(s)
+            if log_cb:
+                log_cb(s)
+            _handle_line(s, False)
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+    finally:
+        if status_thread is not None:
+            status_thread.join(timeout=2.0)
+    return rc, "\n".join(lines)
 
 
 def _now_iso() -> str:
@@ -272,6 +528,7 @@ class NvidiaDriverStatus:
     reboot_required: bool
     history_count: int
     last_rollback_target: str | None
+    active_job: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -307,6 +564,7 @@ class NvidiaDriverStatus:
             reboot_required=bool(data.get("reboot_required", False)),
             history_count=int(data.get("history_count", 0)),
             last_rollback_target=data.get("last_rollback_target"),
+            active_job=data.get("active_job"),
         )
 
 
@@ -315,6 +573,17 @@ class NvidiaDriverController:
 
     def __init__(self, gpu: GpuController | None = None) -> None:
         self.gpu = gpu or GpuController()
+        self._cache_lock = threading.Lock()
+        self._branches_cache: dict[tuple[bool, bool], tuple[float, list[DriverBranch]]] = {}
+        self._requires_open_cache: bool | None = None
+        self._sb_cache: bool | None = None
+        self._meta_cache: tuple[float, dict[str, Any]] | None = None
+
+    def invalidate_cache(self) -> None:
+        """Clear cached branch, package, and service metadata after mutations."""
+        with self._cache_lock:
+            self._branches_cache.clear()
+            self._meta_cache = None
 
     # --- Low-level inspection helpers ---
     @staticmethod
@@ -463,41 +732,55 @@ class NvidiaDriverController:
         return enabled, active
 
     def _get_secure_boot_enabled(self) -> bool | None:
+        with self._cache_lock:
+            if self._sb_cache is not None:
+                return self._sb_cache
         if not shutil.which("mokutil"):
             return None
+        val: bool | None = None
         try:
             res = _run_cmd(["mokutil", "--sb-state"], timeout=5)
             txt = (res.stdout + " " + res.stderr).lower()
             if "secureboot enabled" in txt:
-                return True
-            if "secureboot disabled" in txt:
-                return False
+                val = True
+            elif "secureboot disabled" in txt:
+                val = False
         except (OSError, subprocess.SubprocessError):
             pass
-        return None
+        if val is not None:
+            with self._cache_lock:
+                self._sb_cache = val
+        return val
 
     def requires_open_kernel(self) -> bool:
         """True on RTX 50-series / Blackwell GPUs that require -open kernel modules."""
+        with self._cache_lock:
+            if self._requires_open_cache is not None:
+                return self._requires_open_cache
+        found = False
         _ver, mod_type = self._read_proc_version()
         if mod_type == "open":
-            return True
-        try:
-            res = _run_cmd(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], timeout=5)
-            if res.returncode == 0:
-                name = res.stdout.upper()
-                if "RTX 50" in name or "GB20" in name or "BLACKWELL" in name:
-                    return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-        if shutil.which("lspci"):
+            found = True
+        else:
             try:
-                res = _run_cmd(["lspci", "-d", "10de:"], timeout=5)
-                up = res.stdout.upper()
-                if "RTX 50" in up or "GB20" in up or "BLACKWELL" in up:
-                    return True
+                res = _run_cmd(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], timeout=5)
+                if res.returncode == 0:
+                    name = res.stdout.upper()
+                    if "RTX 50" in name or "GB20" in name or "BLACKWELL" in name:
+                        found = True
             except (OSError, subprocess.SubprocessError):
                 pass
-        return False
+            if not found and shutil.which("lspci"):
+                try:
+                    res = _run_cmd(["lspci", "-d", "10de:"], timeout=5)
+                    up = res.stdout.upper()
+                    if "RTX 50" in up or "GB20" in up or "BLACKWELL" in up:
+                        found = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        with self._cache_lock:
+            self._requires_open_cache = found
+        return found
 
     # --- Apt Policy & Branch Discovery (Ubuntu Official Repos Only) ---
     @staticmethod
@@ -577,7 +860,15 @@ class NvidiaDriverController:
         *,
         include_server: bool = False,
         include_incompatible: bool = False,
+        force_refresh: bool = False,
     ) -> list[DriverBranch]:
+        cache_key = (bool(include_server), bool(include_incompatible))
+        if not force_refresh:
+            with self._cache_lock:
+                entry = self._branches_cache.get(cache_key)
+                if entry and (time.monotonic() - entry[0]) < 180.0:
+                    return list(entry[1])
+
         pkgs, kmod_map = self._discover_candidate_packages(include_server=include_server)
         installed_pkgs = self._get_installed_nvidia_packages()
         cur_pkg, _, _ = self._detect_installed_driver_pkg(installed_pkgs)
@@ -647,7 +938,18 @@ class NvidiaDriverController:
                 if b.installed or (b.compatible and (not kmod_map or b.kmod_package))
             ]
 
+        with self._cache_lock:
+            self._branches_cache[cache_key] = (time.monotonic(), list(branches))
         return branches
+
+    def _get_fast_pkg_policy(self, pkg: str | None) -> str | None:
+        if not pkg:
+            return None
+        try:
+            pol_res = _run_cmd(["apt-cache", "policy", pkg], timeout=5)
+            return self._parse_apt_policy(pol_res.stdout).get(pkg, {}).get("candidate")
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     @staticmethod
     def _apt_summary(pkg: str) -> str | None:
@@ -690,39 +992,94 @@ class NvidiaDriverController:
                         hits.append(entry)
         return hits
 
-    def get_status(self) -> NvidiaDriverStatus:
-        installed_pkgs = self._get_installed_nvidia_packages()
-        inst_pkg, inst_branch, inst_ver = self._detect_installed_driver_pkg(installed_pkgs)
+    def get_status(self, *, fast: bool = False) -> NvidiaDriverStatus:
+        now = time.monotonic()
+        meta: dict[str, Any] | None = None
+        with self._cache_lock:
+            if self._meta_cache and (now - self._meta_cache[0]) < 15.0:
+                meta = self._meta_cache[1]
+            cached_branch_entry = self._branches_cache.get((False, False))
+            cached_branches = (
+                list(cached_branch_entry[1])
+                if cached_branch_entry and (now - cached_branch_entry[0]) < 180.0
+                else None
+            )
+
+        if meta is not None and (fast or cached_branches is not None):
+            inst_pkg = meta["inst_pkg"]
+            inst_branch = meta["inst_branch"]
+            inst_ver = meta["inst_ver"]
+            cand_ver = meta["cand_ver"]
+            latest_branch = meta["latest_branch"]
+            update_available = meta["update_available"]
+            held_pkgs = meta["held_pkgs"]
+            prime_mode = meta["prime_mode"]
+            boost_en = meta["boost_en"]
+            boost_act = meta["boost_act"]
+            branches = cached_branches or []
+        else:
+            installed_pkgs = self._get_installed_nvidia_packages()
+            inst_pkg, inst_branch, inst_ver = self._detect_installed_driver_pkg(installed_pkgs)
+            if cached_branches is not None:
+                branches = cached_branches
+            elif fast:
+                branches = []
+            else:
+                branches = self.list_branches(include_server=False, include_incompatible=False)
+
+            cand_ver = None
+            latest_branch = None
+            for b in branches:
+                if b.recommended and b.candidate_version:
+                    latest_branch = b.branch
+                if inst_pkg and b.package == inst_pkg:
+                    cand_ver = b.candidate_version
+            if fast and cand_ver is None and inst_pkg:
+                cand_ver = self._get_fast_pkg_policy(inst_pkg)
+
+            update_available = False
+            if inst_ver and cand_ver and cand_ver != inst_ver:
+                try:
+                    cmp = _run_cmd(["dpkg", "--compare-versions", cand_ver, "gt", inst_ver], timeout=5)
+                    update_available = cmp.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    update_available = cand_ver != inst_ver
+            elif latest_branch and inst_branch and latest_branch != inst_branch:
+                if self._major_from_branch(latest_branch) > self._major_from_branch(inst_branch):
+                    update_available = True
+
+            held_pkgs = self._get_held_nvidia_packages()
+            prime_mode = self._get_prime_mode()
+            boost_en, boost_act = self._get_service_state("nvidia-powerd.service")
+            with self._cache_lock:
+                self._meta_cache = (
+                    time.monotonic(),
+                    {
+                        "inst_pkg": inst_pkg,
+                        "inst_branch": inst_branch,
+                        "inst_ver": inst_ver,
+                        "cand_ver": cand_ver,
+                        "latest_branch": latest_branch,
+                        "update_available": update_available,
+                        "held_pkgs": held_pkgs,
+                        "prime_mode": prime_mode,
+                        "boost_en": boost_en,
+                        "boost_act": boost_act,
+                    },
+                )
+
         loaded_ver, mod_type = self._read_proc_version()
         need_open = self.requires_open_kernel()
-        branches = self.list_branches(include_server=False, include_incompatible=False)
-
-        cand_ver: str | None = None
-        latest_branch: str | None = None
-        for b in branches:
-            if b.recommended and b.candidate_version:
-                latest_branch = b.branch
-            if inst_pkg and b.package == inst_pkg:
-                cand_ver = b.candidate_version
-
-        update_available = False
-        if inst_ver and cand_ver and cand_ver != inst_ver:
-            try:
-                cmp = _run_cmd(["dpkg", "--compare-versions", cand_ver, "gt", inst_ver], timeout=5)
-                update_available = cmp.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                update_available = cand_ver != inst_ver
-        elif latest_branch and inst_branch and latest_branch != inst_branch:
-            if self._major_from_branch(latest_branch) > self._major_from_branch(inst_branch):
-                update_available = True
-
         bdf, rt_status = self.gpu.find_nvidia_pci_device()
         live_params = self._read_live_params()
         rtd3_str, s0ix_sup, s0ix_str = self._read_gpu_power_info()
         drm_params = self._read_drm_params()
         cfg_mp = self.get_modprobe_config()
         safe_mode = self.get_safe_mode_state()
-        boost_en, boost_act = self._get_service_state("nvidia-powerd.service")
+
+        # Avoid waking an RTD3-suspended GPU just to query persistence/compute mode
+        persistence = None if rt_status == "suspended" else self.gpu.get_persistence_mode()
+        compute_mode = None if rt_status == "suspended" else self.gpu.get_compute_mode()
 
         history = self.get_history()
         rollback_target = None
@@ -760,12 +1117,12 @@ class NvidiaDriverController:
             candidate_version=cand_ver,
             update_available=update_available,
             latest_branch=latest_branch,
-            held_packages=self._get_held_nvidia_packages(),
-            prime_mode=self._get_prime_mode(),
-            persistence_mode=self.gpu.get_persistence_mode(),
+            held_packages=held_pkgs,
+            prime_mode=prime_mode,
+            persistence_mode=persistence,
             dynamic_boost_enabled=boost_en,
             dynamic_boost_active=boost_act,
-            compute_mode=self.gpu.get_compute_mode(),
+            compute_mode=compute_mode,
             rtd3_status=rtd3_str,
             s0ix_supported=s0ix_sup,
             s0ix_status=s0ix_str,
@@ -853,6 +1210,7 @@ class NvidiaDriverController:
         state = self.get_safe_mode_state()
         state.watchdog_enabled = bool(enabled)
         self.save_safe_mode_state(state)
+        self.invalidate_cache()
         return state
 
     @staticmethod
@@ -882,8 +1240,10 @@ class NvidiaDriverController:
         *,
         update_initramfs: bool = True,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> SafeModeState:
         _require_root("Enabling NVIDIA Safe Driver Mode")
+        _emit_progress(progress_cb, phase="Enabling Safe Mode (iGPU fallback)", percent=15.0, target_driver="amdgpu (iGPU)", detail=reason)
         state = self.get_safe_mode_state()
         cur_prime = self._get_prime_mode()
         if not state.safe_mode_active:
@@ -905,6 +1265,7 @@ class NvidiaDriverController:
 
         _log(f"Engaging NVIDIA Safe Driver Mode (iGPU fallback): {reason}")
         self._write_safemode_blacklist()
+        _emit_progress(progress_cb, phase="Blacklisting NVIDIA & switching PRIME", percent=35.0, current_item="prime-select intel")
 
         if shutil.which("prime-select"):
             res = _run_cmd(["prime-select", "intel"], timeout=20)
@@ -935,12 +1296,18 @@ class NvidiaDriverController:
         self.save_safe_mode_state(state)
 
         if update_initramfs and shutil.which("update-initramfs"):
+            _emit_progress(progress_cb, phase="Updating initramfs", percent=65.0, current_item="update-initramfs")
             _log("Updating initramfs to persist iGPU-only blacklist across early boot...")
-            _stream_cmd(
+            _stream_apt_cmd(
                 ["update-initramfs", "-u", "-k", os.uname().release],
                 log_cb=log_cb,
+                progress_cb=progress_cb,
+                stage_start=65.0,
+                stage_end=98.0,
                 timeout=300,
             )
+        self.invalidate_cache()
+        _emit_progress(progress_cb, phase="Safe Driver Mode enabled (iGPU fallback)", percent=100.0)
         return state
 
     def disable_safe_mode(
@@ -949,8 +1316,10 @@ class NvidiaDriverController:
         restore_prime: str | None = None,
         update_initramfs: bool = True,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> SafeModeState:
         _require_root("Disabling NVIDIA Safe Driver Mode")
+        _emit_progress(progress_cb, phase="Restoring NVIDIA driver mode", percent=15.0)
         state = self.get_safe_mode_state()
         if SAFEMODE_BLACKLIST_PATH.exists():
             SAFEMODE_BLACKLIST_PATH.unlink()
@@ -960,6 +1329,7 @@ class NvidiaDriverController:
         target_prime = restore_prime or state.previous_prime_mode or "on-demand"
         if target_prime not in ("on-demand", "nvidia", "intel"):
             target_prime = "on-demand"
+        _emit_progress(progress_cb, phase=f"Restoring PRIME profile ({target_prime})", percent=40.0, target_driver=target_prime)
         if shutil.which("prime-select"):
             res = _run_cmd(["prime-select", target_prime], timeout=20)
             if log_cb:
@@ -972,13 +1342,19 @@ class NvidiaDriverController:
         self.save_safe_mode_state(state)
 
         if update_initramfs and shutil.which("update-initramfs"):
+            _emit_progress(progress_cb, phase="Updating initramfs", percent=65.0, current_item="update-initramfs")
             if log_cb:
                 log_cb("Updating initramfs...")
-            _stream_cmd(
+            _stream_apt_cmd(
                 ["update-initramfs", "-u", "-k", os.uname().release],
                 log_cb=log_cb,
+                progress_cb=progress_cb,
+                stage_start=65.0,
+                stage_end=98.0,
                 timeout=300,
             )
+        self.invalidate_cache()
+        _emit_progress(progress_cb, phase="Normal NVIDIA mode restored", percent=100.0)
         return state
 
     def run_boot_guard(self, *, dry_run: bool = False) -> dict[str, Any]:
@@ -1063,6 +1439,7 @@ class NvidiaDriverController:
         hold_after: bool = False,
         force_proprietary: bool = False,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> dict[str, Any]:
         """Install or update an NVIDIA driver strictly from Ubuntu's official repos."""
         _require_root("Installing or updating NVIDIA drivers")
@@ -1070,15 +1447,19 @@ class NvidiaDriverController:
             raise HardwareUnsupportedError("apt-get not found on this system")
 
         env = {"DEBIAN_FRONTEND": "noninteractive"}
+        _emit_progress(progress_cb, phase="Refreshing APT package lists", percent=2.0, detail="apt-get update")
         if log_cb:
             log_cb("Refreshing Ubuntu APT package lists...")
         rc, _ = _stream_cmd(["apt-get", "update"], log_cb=log_cb, env=env, timeout=180)
         if rc != 0:
             raise RuntimeError("apt-get update failed; check internet connectivity or apt sources.")
 
+        _emit_progress(progress_cb, phase="Resolving Ubuntu driver branches", percent=6.0)
         installed_pkgs = self._get_installed_nvidia_packages()
         cur_pkg, cur_branch, cur_ver = self._detect_installed_driver_pkg(installed_pkgs)
-        branches = self.list_branches(include_server=True, include_incompatible=True)
+        installed_label = f"{cur_branch} ({cur_ver})" if cur_branch and cur_ver else (cur_pkg or "none")
+
+        branches = self.list_branches(include_server=True, include_incompatible=True, force_refresh=True)
         need_open = self.requires_open_kernel()
 
         if target_branch:
@@ -1123,13 +1504,22 @@ class NvidiaDriverController:
                 f"Version '{target_version}' of '{target_pkg}' not found in APT policy ({avail_vers})."
             )
 
+        target_label = f"{resolved_branch} ({target_version or cand_ver or 'latest'})"
+        _emit_progress(
+            progress_cb,
+            phase="Simulating dependencies",
+            percent=10.0,
+            installed_driver=installed_label,
+            target_driver=target_label,
+            current_item=target_pkg,
+        )
+
         install_spec = f"{target_pkg}={target_version}" if target_version else target_pkg
         cmd_install = ["apt-get", "install", "-y"]
         if target_version or (cur_pkg and target_pkg != cur_pkg and self._major_from_branch(resolved_branch) < self._major_from_branch(cur_branch or "")):
             cmd_install.append("--allow-downgrades")
         cmd_install.append(install_spec)
 
-        # Include Ubuntu prebuilt kernel modules metapackage if ubuntu-drivers exposes one
         for b in branches:
             if b.package == target_pkg and b.kmod_package and not target_version:
                 cmd_install.append(b.kmod_package)
@@ -1142,18 +1532,17 @@ class NvidiaDriverController:
         if dry_rc != 0:
             raise RuntimeError(f"APT dry-run failed for {install_spec}:\n{dry_out}")
 
+        _emit_progress(progress_cb, phase="Saving rollback snapshot", percent=13.0)
         snap = self.snapshot_current(action=f"pre-install:{resolved_branch}")
         if log_cb:
             log_cb(f"Saved rollback snapshot #{snap.id}: {snap.package} ({snap.version})")
 
-        # Unhold any held nvidia packages so apt-get can transition cleanly
         held = self._get_held_nvidia_packages()
         if held:
             if log_cb:
                 log_cb(f"Temporarily unholding {len(held)} NVIDIA package(s)...")
             _run_cmd(["apt-mark", "unhold", *held], timeout=15)
 
-        # Arm Safe Mode verification before modifying the driver
         sm_state = self.get_safe_mode_state()
         if sm_state.safe_mode_active and SAFEMODE_BLACKLIST_PATH.exists():
             SAFEMODE_BLACKLIST_PATH.unlink()
@@ -1170,25 +1559,40 @@ class NvidiaDriverController:
         }
         self.save_safe_mode_state(sm_state)
 
-        # Remove conflicting old driver metapackage in the same transaction if switching branches
         if cur_pkg and cur_pkg != target_pkg:
             cmd_install.append(f"{cur_pkg}-")
 
+        _emit_progress(progress_cb, phase="Starting APT download & install", percent=15.0)
         if log_cb:
             log_cb(f"Executing: {' '.join(cmd_install)}")
-        rc, out = _stream_cmd(cmd_install, log_cb=log_cb, env=env, timeout=900)
+        rc, out = _stream_apt_cmd(
+            cmd_install,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            stage_start=15.0,
+            stage_end=88.0,
+            env=env,
+            timeout=900,
+        )
         if rc != 0:
             raise RuntimeError(f"APT install failed (exit {rc}). See {NVIDIA_LOG_PATH} for details.")
 
         if shutil.which("update-initramfs") and "update-initramfs" not in out:
+            _emit_progress(progress_cb, phase="Updating initramfs", percent=90.0, current_item="update-initramfs")
             if log_cb:
                 log_cb("Refreshing initramfs...")
-            _stream_cmd(["update-initramfs", "-u", "-k", os.uname().release], log_cb=log_cb, timeout=300)
+            _stream_apt_cmd(
+                ["update-initramfs", "-u", "-k", os.uname().release],
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                stage_start=90.0,
+                stage_end=98.0,
+                timeout=300,
+            )
 
         new_pkgs = self._get_installed_nvidia_packages()
         new_pkg, new_branch, new_ver = self._detect_installed_driver_pkg(new_pkgs)
 
-        # Append an unverified record of the newly installed state
         entries = self.get_history()
         entries.append(
             DriverHistoryEntry(
@@ -1209,6 +1613,15 @@ class NvidiaDriverController:
         if hold_after:
             self.set_hold(True)
 
+        self.invalidate_cache()
+        _emit_progress(
+            progress_cb,
+            phase="Completed (reboot required)",
+            percent=100.0,
+            installed_driver=f"{new_branch or resolved_branch} ({new_ver or cand_ver})",
+            target_driver=target_label,
+        )
+
         return {
             "package": new_pkg or target_pkg,
             "branch": new_branch or resolved_branch,
@@ -1226,8 +1639,10 @@ class NvidiaDriverController:
         hold: bool = False,
         restore_settings: bool = False,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> dict[str, Any]:
         _require_root("Rolling back NVIDIA driver")
+        _emit_progress(progress_cb, phase="Selecting rollback snapshot", percent=1.0)
         entries = self.get_history()
         installed_pkgs = self._get_installed_nvidia_packages()
         cur_pkg, cur_branch, cur_ver = self._detect_installed_driver_pkg(installed_pkgs)
@@ -1259,7 +1674,6 @@ class NvidiaDriverController:
                     target_version = chosen_entry.version
 
         if not target_branch:
-            # Fallback to previous compatible official Ubuntu branch
             branches = [
                 b for b in self.list_branches(include_server=False, include_incompatible=False)
                 if b.compatible and b.candidate_version and b.branch != cur_branch
@@ -1275,9 +1689,11 @@ class NvidiaDriverController:
             target_version=target_version,
             hold_after=hold,
             log_cb=log_cb,
+            progress_cb=progress_cb,
         )
 
         if restore_settings and chosen_entry is not None:
+            _emit_progress(progress_cb, phase="Restoring snapshot PRIME/modprobe settings", percent=99.0)
             if chosen_entry.prime_mode in ("on-demand", "nvidia", "intel"):
                 try:
                     self.set_prime_mode(chosen_entry.prime_mode)
@@ -1296,6 +1712,7 @@ class NvidiaDriverController:
                     drm_fbdev=mp.get("drm_fbdev"),
                     update_initramfs=False,
                 )
+        self.invalidate_cache()
         return res
 
     # --- Hold, Runtime Service & Modprobe Settings ---
@@ -1312,6 +1729,7 @@ class NvidiaDriverController:
         res = _run_cmd(["apt-mark", action, *core_pkgs], timeout=20)
         if res.returncode != 0:
             raise RuntimeError(f"apt-mark {action} failed: {res.stderr.strip()}")
+        self.invalidate_cache()
         return core_pkgs if held else []
 
     def set_dynamic_boost(self, enabled: bool) -> bool:
@@ -1320,6 +1738,7 @@ class NvidiaDriverController:
         res1 = _run_cmd(["systemctl", op, "--now", "nvidia-powerd.service"], timeout=20)
         if res1.returncode != 0:
             raise RuntimeError(f"systemctl {op} nvidia-powerd failed: {res1.stderr.strip()}")
+        self.invalidate_cache()
         return enabled
 
     def set_prime_mode(self, mode: str) -> str:
@@ -1332,6 +1751,7 @@ class NvidiaDriverController:
         res = _run_cmd(["prime-select", m], timeout=20)
         if res.returncode != 0:
             raise RuntimeError(f"prime-select {m} failed: {(res.stderr or res.stdout).strip()}")
+        self.invalidate_cache()
         return m
 
     def get_modprobe_config(self) -> NvidiaModprobeConfig:
@@ -1383,8 +1803,10 @@ class NvidiaDriverController:
         drm_fbdev: bool | None = None,
         update_initramfs: bool = True,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> dict[str, Any]:
         _require_root("Updating NVIDIA kernel module options")
+        _emit_progress(progress_cb, phase="Writing kernel module options", percent=20.0, current_item=MODPROBE_DROPIN_PATH.name)
         cfg = self.get_modprobe_config()
 
         if dynamic_power_management is not None:
@@ -1450,10 +1872,20 @@ class NvidiaDriverController:
             log_cb(f"Wrote {MODPROBE_DROPIN_PATH}")
 
         if update_initramfs and shutil.which("update-initramfs"):
+            _emit_progress(progress_cb, phase="Updating initramfs", percent=45.0, current_item="update-initramfs")
             if log_cb:
                 log_cb("Updating initramfs to apply kernel module settings...")
-            _stream_cmd(["update-initramfs", "-u", "-k", os.uname().release], log_cb=log_cb, timeout=300)
+            _stream_apt_cmd(
+                ["update-initramfs", "-u", "-k", os.uname().release],
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                stage_start=45.0,
+                stage_end=98.0,
+                timeout=300,
+            )
 
+        self.invalidate_cache()
+        _emit_progress(progress_cb, phase="Kernel module options saved (reboot required)", percent=100.0)
         out = cfg.to_dict()
         out["reboot_required"] = True
         return out
@@ -1463,8 +1895,10 @@ class NvidiaDriverController:
         *,
         update_initramfs: bool = True,
         log_cb: LogCallback = None,
+        progress_cb: ProgressCallback = None,
     ) -> dict[str, Any]:
         _require_root("Resetting NVIDIA kernel module options")
+        _emit_progress(progress_cb, phase="Resetting kernel module options", percent=25.0)
         removed = False
         if MODPROBE_DROPIN_PATH.exists():
             MODPROBE_DROPIN_PATH.unlink()
@@ -1474,7 +1908,17 @@ class NvidiaDriverController:
         for svc in ("nvidia-suspend.service", "nvidia-resume.service", "nvidia-hibernate.service"):
             _run_cmd(["systemctl", "enable", svc], timeout=10)
         if removed and update_initramfs and shutil.which("update-initramfs"):
+            _emit_progress(progress_cb, phase="Updating initramfs", percent=50.0, current_item="update-initramfs")
             if log_cb:
                 log_cb("Updating initramfs...")
-            _stream_cmd(["update-initramfs", "-u", "-k", os.uname().release], log_cb=log_cb, timeout=300)
+            _stream_apt_cmd(
+                ["update-initramfs", "-u", "-k", os.uname().release],
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                stage_start=50.0,
+                stage_end=98.0,
+                timeout=300,
+            )
+        self.invalidate_cache()
+        _emit_progress(progress_cb, phase="Reset to Ubuntu defaults (reboot required)", percent=100.0)
         return {"reset": True, "removed": removed, "reboot_required": removed}

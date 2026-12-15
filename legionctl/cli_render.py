@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -176,6 +178,30 @@ def render_nvidia_status(console: Console, st: NvidiaDriverStatus) -> None:
     )
     console.print(Panel(hdr, title="[bold white]LegionCtl NVIDIA Driver Status[/]", border_style="green"))
 
+    job = st.active_job
+    if job and job.get("state") in ("running", "ok", "failed"):
+        jstate = str(job.get("state", "idle"))
+        pct = float(job.get("percent") or 0.0)
+        border = "cyan" if jstate == "running" else ("green" if jstate == "ok" else "red")
+        filled = max(0, min(24, int(round(pct / 100.0 * 24))))
+        bar = f"[{'#' * filled}{'-' * (24 - filled)}]"
+        dl = job.get("download_text") or ""
+        dl_part = f" | [cyan]DL:[/] {dl}" if dl else ""
+        drv_from = job.get("installed_driver") or st.installed_package or "none"
+        drv_to = job.get("target_driver") or ""
+        arrow = f" ({drv_from} -> {drv_to})" if drv_to else ""
+        elapsed = job.get("elapsed_s")
+        el_part = f" | {elapsed:.1f}s" if isinstance(elapsed, (int, float)) else ""
+        jline = (
+            f"[bold]{job.get('action')}{arrow}[/] [{jstate.upper()}]  "
+            f"{bar} {pct:5.1f}%  |  {job.get('phase', 'working')}{dl_part}{el_part}"
+        )
+        if job.get("current_item"):
+            jline += f"\n[dim]Current:[/] {job.get('current_item')}"
+        if jstate == "failed" and job.get("error"):
+            jline += f"\n[red]Error:[/] {job.get('error')}"
+        console.print(Panel(jline, title="[bold white]Current / Last Driver Job[/]", border_style=border))
+
     t_drv = Table(title="Driver Lifecycle, Repos & Safe Mode", expand=True)
     t_drv.add_column("Item", style="bold")
     t_drv.add_column("State")
@@ -283,3 +309,43 @@ def render_nvidia_processes(console: Console, procs: list[GpuProcess]) -> None:
     for p in procs:
         t.add_row(str(p.pid), p.kind, p.name, str(p.used_memory_mb))
     console.print(t)
+
+
+def render_nvidia_job(console: Console, job: dict[str, Any]) -> None:
+    """Render live or recently completed background NVIDIA driver job progress."""
+    state = str(job.get("state") or "idle")
+    if state == "idle" or not job.get("job_id"):
+        console.print("[dim]No NVIDIA driver job is running or recorded in this daemon session.[/]")
+        return
+
+    pct = float(job.get("percent") or 0.0)
+    filled = max(0, min(30, int(round(pct / 100.0 * 30))))
+    bar = f"[{'#' * filled}{'-' * (30 - filled)}]"
+    border = "cyan" if state == "running" else ("green" if state == "ok" else "red")
+    elapsed = job.get("elapsed_s")
+    el_str = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "n/a"
+
+    lines = [
+        f"[bold cyan]Job ID:[/] {job.get('job_id')}  |  [bold cyan]Action:[/] {job.get('action')}  |  "
+        f"[bold cyan]State:[/] {state.upper()}  |  [bold cyan]Elapsed:[/] {el_str}",
+        f"[bold cyan]Progress:[/] {bar} [bold]{pct:5.1f}%[/]  |  [bold cyan]Phase:[/] {job.get('phase') or 'working'}",
+        f"[bold cyan]Driver:[/] {job.get('installed_driver') or 'none'}"
+        + (f"  ->  [bold green]{job.get('target_driver')}[/]" if job.get("target_driver") else ""),
+    ]
+    if job.get("download_text"):
+        dl_s = str(job.get("download_text"))
+        if job.get("download_speed_text"):
+            dl_s += f" ({job.get('download_speed_text')})"
+        lines.append(f"[bold cyan]Download:[/] {dl_s}")
+    if job.get("current_item"):
+        lines.append(f"[bold cyan]Current Item:[/] {job.get('current_item')}")
+    if job.get("detail"):
+        lines.append(f"[dim]Detail:[/] {job.get('detail')}")
+    if state == "failed" and job.get("error"):
+        lines.append(f"[bold red]Error:[/] {job.get('error')}")
+    console.print(Panel("\n".join(lines), title="[bold white]NVIDIA Background Job Status[/]", border_style=border))
+
+    logs = job.get("logs") or []
+    if logs:
+        tail = "\n".join(str(x) for x in logs[-12:])
+        console.print(Panel(tail, title="[dim]Recent Job Output[/]", border_style="dim"))

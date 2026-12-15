@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import curses
+import threading
 import time
 from typing import Any
 
@@ -36,42 +37,115 @@ class LegionTUI:
         self.sel = 0
         self.status_msg = "Use 1-6/Tab to switch tabs, Up/Down to select, Left/Right/Enter to change, q to quit."
         self.status_is_err = False
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
         self.snap: SystemSnapshot = self.client.get_snapshot()
         self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
         self.nv_status: NvidiaDriverStatus | None = None
+        self.nv_job: dict[str, Any] | None = None
         self._nv_job_id: str | None = None
+        self._force_nv_refresh = True
         self._last_refresh = time.monotonic()
 
     def _refresh_nvidia(self) -> None:
-        try:
-            self.nv_status = self.client.get_nvidia_status()
-        except Exception:
-            pass
+        with self._lock:
+            self._force_nv_refresh = True
+        self._wake_evt.set()
 
-    def _poll_nvidia_job(self) -> None:
-        if not self._nv_job_id:
-            return
-        st = self.client.get_nvidia_job_status(job_id=self._nv_job_id, since=0)
-        state = st.get("state")
-        if state == "running":
-            logs = st.get("logs") or []
-            tail = logs[-1] if logs else "working..."
-            self._set_msg(f"[NVIDIA {st.get('action')}] {tail[:60]}")
-        elif state == "ok":
-            self._nv_job_id = None
-            self._refresh_nvidia()
-            self._set_msg(f"NVIDIA {st.get('action')} finished cleanly (reboot if kernel/modprobe changed).")
-        elif state == "failed":
-            self._nv_job_id = None
-            self._set_msg(f"NVIDIA {st.get('action')} failed: {st.get('error')}", err=True)
+    def _bg_poll_loop(self) -> None:
+        last_snap = 0.0
+        last_nv = 0.0
+        last_job = 0.0
+        while not self._stop_evt.is_set():
+            now = time.monotonic()
+            with self._lock:
+                tab = self.tab
+                job_id = self._nv_job_id
+                force_nv = self._force_nv_refresh
+                need_nv = self.nv_status is None
+                prev_running = bool(self.nv_job and self.nv_job.get("state") == "running")
+
+            # 1. Hardware telemetry snapshot every ~1.5s
+            if now - last_snap >= 1.5 or force_nv:
+                try:
+                    snap = self.client.get_snapshot()
+                    dup = snap.daemon_running or self.client.daemon_available()
+                    with self._lock:
+                        self.snap = snap
+                        self.daemon_up = dup
+                        self._last_refresh = time.monotonic()
+                except Exception:
+                    pass
+                last_snap = time.monotonic()
+
+            # 2. Poll active/recent NVIDIA job (0.25s while running, 2.5s idle)
+            job_interval = 0.25 if (job_id or prev_running) else 2.5
+            if job_id or force_nv or (tab == 5 and now - last_job >= job_interval) or (prev_running and now - last_job >= 0.25):
+                try:
+                    jst = self.client.get_nvidia_job_status(job_id=job_id, since=0)
+                    jstate = jst.get("state")
+                    with self._lock:
+                        if jstate == "running":
+                            self.nv_job = jst
+                            self._nv_job_id = jst.get("job_id")
+                            pct = float(jst.get("percent") or 0.0)
+                            phase = jst.get("phase") or "working"
+                            dl = f" | {jst.get('download_text')}" if jst.get("download_text") else ""
+                            self._set_msg(f"[NVIDIA {jst.get('action')}] {pct:.0f}% {phase}{dl}")
+                        elif jstate == "ok":
+                            was_tracking = bool(self._nv_job_id or prev_running)
+                            self.nv_job = jst
+                            self._nv_job_id = None
+                            if was_tracking:
+                                self._force_nv_refresh = True
+                                self._set_msg(
+                                    f"NVIDIA {jst.get('action')} finished cleanly (reboot if kernel/modprobe changed)."
+                                )
+                        elif jstate == "failed":
+                            was_tracking = bool(self._nv_job_id or prev_running)
+                            self.nv_job = jst
+                            self._nv_job_id = None
+                            if was_tracking:
+                                self._set_msg(f"NVIDIA {jst.get('action')} failed: {jst.get('error')}", err=True)
+                except Exception:
+                    pass
+                last_job = time.monotonic()
+
+            # 3. Cached fast NVIDIA driver status on startup, tab 6, or explicit refresh
+            if force_nv or need_nv or (tab == 5 and now - last_nv >= 5.0):
+                try:
+                    nv = self.client.get_nvidia_status(fast=True)
+                    with self._lock:
+                        self.nv_status = nv
+                        self._force_nv_refresh = False
+                        if nv.active_job and nv.active_job.get("state") in ("running", "ok", "failed"):
+                            if not (self.nv_job and self.nv_job.get("state") == "running" and nv.active_job.get("state") != "running"):
+                                self.nv_job = nv.active_job
+                            if nv.active_job.get("state") == "running":
+                                self._nv_job_id = nv.active_job.get("job_id")
+                except Exception:
+                    with self._lock:
+                        self._force_nv_refresh = False
+                last_nv = time.monotonic()
+
+            with self._lock:
+                wait_s = 0.25 if (self._nv_job_id or (self.nv_job and self.nv_job.get("state") == "running")) else 0.5
+            self._wake_evt.wait(wait_s)
+            self._wake_evt.clear()
 
     def _refresh(self, include_nv: bool = False) -> None:
-        self.snap = self.client.get_snapshot()
-        self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
-        if include_nv or self.tab == 5 or self.nv_status is None:
+        try:
+            snap = self.client.get_snapshot()
+            dup = snap.daemon_running or self.client.daemon_available()
+            with self._lock:
+                self.snap = snap
+                self.daemon_up = dup
+                self._last_refresh = time.monotonic()
+        except Exception:
+            pass
+        if include_nv:
             self._refresh_nvidia()
-        self._poll_nvidia_job()
-        self._last_refresh = time.monotonic()
 
     def _set_msg(self, msg: str, err: bool = False) -> None:
         self.status_msg = msg
@@ -191,11 +265,10 @@ class LegionTUI:
                 ("Flip-to-Start (WMI)", self._onoff(sys_st.flip_to_start), ("ext_toggle", "flip_to_start")),
             ]
 
-        if self.nv_status is None:
-            self._refresh_nvidia()
-        nv = self.nv_status
+        with self._lock:
+            nv = self.nv_status
         if nv is None:
-            return [("NVIDIA Driver Info", "unavailable", ("nv_refresh", None))]
+            return [("NVIDIA Driver Info", "Loading in background...", ("nv_refresh", None))]
 
         sm = nv.safe_mode
         mp = nv.configured_modprobe
@@ -420,15 +493,24 @@ class LegionTUI:
                 cur = bool(self.nv_status.safe_mode.safe_mode_active) if self.nv_status else False
                 act = "safe_mode_off" if cur else "safe_mode_on"
                 job = self.client.run_nvidia_job(act, {}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg(f"Started {act}...")
             elif kind == "nv_update":
                 job = self.client.run_nvidia_job("update", {"latest": False}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg("Started Ubuntu NVIDIA driver update job...")
             elif kind == "nv_rollback":
                 job = self.client.run_nvidia_job("rollback", {}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg("Started NVIDIA driver rollback job...")
             elif kind == "nv_toggle_hold":
                 held_now = bool(self.nv_status and self.nv_status.held_packages)
@@ -464,24 +546,36 @@ class LegionTUI:
             elif kind == "nv_toggle_s0ix":
                 nxt = not bool(arg)
                 job = self.client.run_nvidia_job("modprobe_update", {"enable_s0ix": nxt}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg(f"Applying S0ix={nxt} + initramfs update...")
             elif kind == "nv_cycle_rtd3":
                 modes = ["off", "coarse", "fine", "s0ix"]
                 cur_m = modes[arg] if 0 <= int(arg) < len(modes) else "fine"
                 nxt = modes[(modes.index(cur_m) + (delta or 1)) % len(modes)]
                 job = self.client.run_nvidia_job("modprobe_update", {"dynamic_power_management": nxt}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg(f"Applying RTD3={nxt} + initramfs update...")
             elif kind == "nv_toggle_rebar":
                 nxt = not bool(arg)
                 job = self.client.run_nvidia_job("modprobe_update", {"enable_rebar": nxt}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg(f"Applying ReBAR={nxt} + initramfs update...")
             elif kind == "nv_toggle_vram":
                 nxt = not bool(arg)
                 job = self.client.run_nvidia_job("modprobe_update", {"preserve_vram": nxt}, wait=False)
-                self._nv_job_id = job.get("job_id")
+                with self._lock:
+                    self._nv_job_id = job.get("job_id")
+                    self.nv_job = job
+                self._wake_evt.set()
                 self._set_msg(f"Applying PreserveVRAM={nxt} + initramfs update...")
             self._refresh(include_nv=kind.startswith("nv_"))
         except Exception as exc:
@@ -498,14 +592,31 @@ class LegionTUI:
         c_warn = curses.color_pair(5)
         c_err = curses.color_pair(6) | curses.A_BOLD
 
+        with self._lock:
+            snap = self.snap
+            daemon_up = self.daemon_up
+            nv = self.nv_status
+            nv_job = dict(self.nv_job) if self.nv_job else None
+            status_msg = self.status_msg
+            status_is_err = self.status_is_err
+
         # Header bar
-        pf = self.snap.power_fan
-        gpu = self.snap.gpu
-        sys_st = self.snap.system
+        pf = snap.power_fan
+        gpu = snap.gpu
+        sys_st = snap.system
+        if nv and nv.safe_mode.safe_mode_active:
+            drv_tag = "SAFE-MODE(iGPU)"
+        elif nv and nv.installed_branch:
+            drv_tag = f"{nv.installed_branch} {nv.loaded_version or nv.installed_version or ''}".strip()
+        elif nv is None:
+            drv_tag = "loading..."
+        else:
+            drv_tag = "none"
         title = (
-            f" LEGIONCTL TUI  |  BIOS:{self.snap.bios_version or '?'}  "
-            f"|  Daemon:{'ON' if self.daemon_up else 'DIRECT'}  "
-            f"|  Kmod:{'ON' if pf.ext_module_loaded else 'OFF'} "
+            f" LEGIONCTL TUI  |  BIOS:{snap.bios_version or '?'}  "
+            f"|  Daemon:{'ON' if daemon_up else 'DIRECT'}  "
+            f"|  Kmod:{'ON' if pf.ext_module_loaded else 'OFF'}  "
+            f"|  DRV:{drv_tag} "
         )
         self._safe_add(0, 0, title.ljust(w - 1), c_hdr)
 
@@ -528,22 +639,47 @@ class LegionTUI:
         self._safe_add(4, 2, f"{fan_str}   {bat_str}   MODE: {(pf.thermal_mode or '?').upper()}", c_warn)
         self._safe_add(5, 1, "─" * max(1, w - 3), curses.A_DIM)
 
+        # Dynamic NVIDIA job progress banner (visible whenever a job runs or on Tab 6)
+        list_y = 6
+        show_job = bool(nv_job and (nv_job.get("state") == "running" or (self.tab == 5 and nv_job.get("state") in ("ok", "failed"))))
+        if show_job and nv_job is not None and h >= 12:
+            jstate = str(nv_job.get("state") or "running")
+            pct = float(nv_job.get("percent") or 0.0)
+            pbar = _bar(pct, 100.0, 20)
+            drv_from = nv_job.get("installed_driver") or (nv.installed_package if nv else None) or "none"
+            drv_to = nv_job.get("target_driver") or ""
+            arrow = f" {drv_from} -> {drv_to}" if drv_to else f" ({drv_from})"
+            dl = f" | DL: {nv_job.get('download_text')}" if nv_job.get("download_text") else ""
+            el = nv_job.get("elapsed_s")
+            el_s = f" | {el:.1f}s" if isinstance(el, (int, float)) else ""
+            jhdr = f" JOB [{nv_job.get('action')}{arrow}] {pbar} {pct:5.1f}% | {nv_job.get('phase') or 'working'}{dl}{el_s}"
+            jattr = c_err if jstate == "failed" else (c_ok if jstate == "ok" else c_warn | curses.A_BOLD)
+            self._safe_add(6, 2, jhdr, jattr)
+            sub_txt = nv_job.get("error") if jstate == "failed" and nv_job.get("error") else (nv_job.get("current_item") or nv_job.get("detail") or "")
+            if sub_txt:
+                self._safe_add(7, 4, str(sub_txt), c_err if jstate == "failed" else curses.A_DIM)
+                self._safe_add(8, 1, "─" * max(1, w - 3), curses.A_DIM)
+                list_y = 9
+            else:
+                self._safe_add(7, 1, "─" * max(1, w - 3), curses.A_DIM)
+                list_y = 8
+
         # Action list
         items = self._items_for_tab()
         if items:
             self.sel = max(0, min(len(items) - 1, self.sel))
-        max_rows = max(1, h - 9)
+        max_rows = max(1, h - list_y - 3)
         scroll = max(0, self.sel - max_rows + 1)
         for row_i, idx in enumerate(range(scroll, min(len(items), scroll + max_rows))):
             label, val_s, _act = items[idx]
-            y = 6 + row_i
+            y = list_y + row_i
             prefix = "▸ " if idx == self.sel else "  "
             line = f"{prefix}{label:<36} {val_s}"
             self._safe_add(y, 2, line.ljust(max(1, w - 4)), c_sel if idx == self.sel else 0)
 
         # Footer / status bar
         self._safe_add(h - 2, 1, "─" * max(1, w - 3), curses.A_DIM)
-        self._safe_add(h - 1, 2, self.status_msg, c_err if self.status_is_err else c_ok)
+        self._safe_add(h - 1, 2, status_msg, c_err if status_is_err else c_ok)
         self.scr.refresh()
 
     def run(self) -> None:
@@ -556,49 +692,63 @@ class LegionTUI:
         curses.init_pair(4, curses.COLOR_GREEN, -1)
         curses.init_pair(5, curses.COLOR_YELLOW, -1)
         curses.init_pair(6, curses.COLOR_RED, -1)
-        self.scr.timeout(500)
+        self.scr.timeout(120)
 
-        while True:
-            if time.monotonic() - self._last_refresh >= 1.5:
-                self._refresh()
-            self._draw()
-            ch = self.scr.getch()
-            if ch == -1:
-                continue
-            if ch in (ord("q"), ord("Q"), 27):
-                break
-            if ch in (ord("r"), ord("R")):
-                self._refresh(include_nv=True)
-                self._set_msg("Refreshed hardware telemetry.")
-            elif ord("1") <= ch <= ord("6"):
-                self.tab = ch - ord("1")
-                self.sel = 0
-            elif ch == 9:  # Tab
-                self.tab = (self.tab + 1) % len(TABS)
-                self.sel = 0
-            elif ch == curses.KEY_BTAB:
-                self.tab = (self.tab - 1) % len(TABS)
-                self.sel = 0
-            elif ch in (curses.KEY_UP, ord("k")):
-                items = self._items_for_tab()
-                if items:
-                    self.sel = (self.sel - 1) % len(items)
-            elif ch in (curses.KEY_DOWN, ord("j")):
-                items = self._items_for_tab()
-                if items:
-                    self.sel = (self.sel + 1) % len(items)
-            elif ch in (curses.KEY_RIGHT, ord("l"), ord("+"), ord("=")):
-                items = self._items_for_tab()
-                if items:
-                    self._execute(items[self.sel][2], +1)
-            elif ch in (curses.KEY_LEFT, ord("h"), ord("-")):
-                items = self._items_for_tab()
-                if items:
-                    self._execute(items[self.sel][2], -1)
-            elif ch in (10, 13, curses.KEY_ENTER, ord(" ")):
-                items = self._items_for_tab()
-                if items:
-                    self._execute(items[self.sel][2], 0)
+        bg = threading.Thread(target=self._bg_poll_loop, name="legion-tui-bg", daemon=True)
+        bg.start()
+        try:
+            while True:
+                self._draw()
+                ch = self.scr.getch()
+                if ch == -1:
+                    continue
+                if ch in (ord("q"), ord("Q"), 27):
+                    break
+                if ch in (ord("r"), ord("R")):
+                    self._refresh(include_nv=True)
+                    self._set_msg("Refreshing hardware telemetry & driver info...")
+                elif ord("1") <= ch <= ord("6"):
+                    with self._lock:
+                        self.tab = ch - ord("1")
+                        self.sel = 0
+                    if self.tab == 5:
+                        self._wake_evt.set()
+                elif ch == 9:  # Tab
+                    with self._lock:
+                        self.tab = (self.tab + 1) % len(TABS)
+                        self.sel = 0
+                    if self.tab == 5:
+                        self._wake_evt.set()
+                elif ch == curses.KEY_BTAB:
+                    with self._lock:
+                        self.tab = (self.tab - 1) % len(TABS)
+                        self.sel = 0
+                    if self.tab == 5:
+                        self._wake_evt.set()
+                elif ch in (curses.KEY_UP, ord("k")):
+                    items = self._items_for_tab()
+                    if items:
+                        self.sel = (self.sel - 1) % len(items)
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    items = self._items_for_tab()
+                    if items:
+                        self.sel = (self.sel + 1) % len(items)
+                elif ch in (curses.KEY_RIGHT, ord("l"), ord("+"), ord("=")):
+                    items = self._items_for_tab()
+                    if items:
+                        self._execute(items[self.sel][2], +1)
+                elif ch in (curses.KEY_LEFT, ord("h"), ord("-")):
+                    items = self._items_for_tab()
+                    if items:
+                        self._execute(items[self.sel][2], -1)
+                elif ch in (10, 13, curses.KEY_ENTER, ord(" ")):
+                    items = self._items_for_tab()
+                    if items:
+                        self._execute(items[self.sel][2], 0)
+        finally:
+            self._stop_evt.set()
+            self._wake_evt.set()
+            bg.join(timeout=1.0)
 
 
 def run_tui() -> None:

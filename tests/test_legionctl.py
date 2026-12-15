@@ -424,6 +424,21 @@ class NvidiaDriverTests(unittest.TestCase):
 
             def _fake_modprobe(**kwargs):
                 cb = kwargs.get("log_cb")
+                pcb = kwargs.get("progress_cb")
+                if pcb:
+                    pcb(
+                        {
+                            "phase": "Downloading packages",
+                            "percent": 42.5,
+                            "current_item": "nvidia-driver-620-open",
+                            "installed_driver": "nvidia-driver-595-open (595.10)",
+                            "target_driver": "nvidia-driver-620-open",
+                            "download_done_bytes": 50_000_000,
+                            "download_total_bytes": 100_000_000,
+                            "download_text": "50.0 MB / 100.0 MB (50%) @ 25.0 MB/s",
+                            "download_speed_text": "25.0 MB/s",
+                        }
+                    )
                 if cb:
                     cb("step 1: writing modprobe")
                     cb("step 2: done")
@@ -441,17 +456,121 @@ class NvidiaDriverTests(unittest.TestCase):
                     threading.Event().wait(0.02)
                 try:
                     client = LegionClient(socket_path=str(sock_path))
+                    idle_st = client.get_nvidia_job_status()
+                    self.assertEqual(idle_st["state"], "idle")
                     streamed: list[str] = []
+                    prog_events: list[dict] = []
                     res = client.run_nvidia_job(
                         "modprobe_update",
                         {"enable_s0ix": True, "update_initramfs": False},
                         on_line=streamed.append,
+                        on_progress=prog_events.append,
                     )
                     self.assertEqual(res["state"], "ok")
                     self.assertTrue(any("step 1" in line for line in streamed))
+                    self.assertEqual(res["percent"], 100.0)
+                    self.assertIsInstance(res.get("elapsed_s"), float)
+                    self.assertTrue(any(p.get("download_text") for p in prog_events))
+
+                    latest = client.get_nvidia_job_status(job_id=res["job_id"])
+                    self.assertEqual(latest["installed_driver"], "nvidia-driver-595-open (595.10)")
+                    self.assertEqual(latest["target_driver"], "nvidia-driver-620-open")
+                    self.assertIn("25.0 MB/s", latest["download_text"])
                 finally:
                     daemon._stop_event.set()
                     t.join(timeout=3.0)
+
+    def test_parse_apt_progress_line_and_fast_status_cache(self) -> None:
+        from legionctl.core.nvidia_driver import _parse_apt_progress_line
+
+        st: dict = {}
+        _parse_apt_progress_line("Need to get 412 MB of archives.", st)
+        self.assertEqual(st["download_total_bytes"], 412_000_000)
+        self.assertEqual(st["phase"], "Downloading packages")
+        self.assertIn("412.0 MB", st["download_text"])
+
+        _parse_apt_progress_line("Get:1 https://archive.ubuntu.com/ubuntu noble nvidia-driver-620-open [12.5 MB]", st)
+        self.assertEqual(st["current_item"], "nvidia-driver-620-open")
+        self.assertEqual(st["phase"], "Downloading packages")
+        self.assertGreater(st["percent"], 0.0)
+
+        _parse_apt_progress_line("dlstatus:al:50.0:Downloading package 1 of 4 (24.5 MB/s)", st)
+        self.assertEqual(st["phase"], "Downloading packages")
+        self.assertEqual(st["download_speed_text"], "24.5 MB/s")
+        self.assertIn("50%", st["download_text"])
+
+        _parse_apt_progress_line("Fetched 412 MB in 16s (25.1 MB/s)", st)
+        self.assertEqual(st["download_done_bytes"], 412_000_000)
+
+        _parse_apt_progress_line("pmstatus:nvidia-driver-620-open:60.0:Unpacking nvidia-driver-620-open", st)
+        self.assertEqual(st["current_item"], "nvidia-driver-620-open")
+        self.assertEqual(st["phase"], "Installing & configuring packages")
+        self.assertGreater(st["percent"], 50.0)
+
+        _parse_apt_progress_line("update-initramfs: Generating /boot/initrd.img-7.0.0-48-generic", st)
+        self.assertEqual(st["phase"], "Updating initramfs")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            ctl = NvidiaDriverController()
+            ctl.gpu.find_nvidia_pci_device = mock.Mock(return_value=("0000:01:00.0", "active"))
+            ctl.gpu.get_persistence_mode = mock.Mock(return_value=False)
+            ctl.gpu.get_compute_mode = mock.Mock(return_value="default")
+            with mock.patch.object(nvidia_driver, "HISTORY_PATH", tpath / "hist.json"), mock.patch.object(
+                nvidia_driver, "SAFE_MODE_STATE_PATH", tpath / "safe.json"
+            ), mock.patch.object(
+                nvidia_driver, "MODPROBE_DROPIN_PATH", tpath / "99.conf"
+            ), mock.patch.object(
+                ctl, "list_branches", return_value=[]
+            ) as mock_branches, mock.patch.object(
+                ctl, "_get_installed_nvidia_packages", return_value={"nvidia-driver-620-open": "620.73.04"}
+            ) as mock_installed, mock.patch.object(
+                ctl, "_detect_installed_driver_pkg", return_value=("nvidia-driver-620-open", "620-open", "620.73.04")
+            ) as mock_pkg, mock.patch.object(
+                ctl, "_get_fast_pkg_policy", return_value="620.73.04"
+            ) as mock_policy, mock.patch.object(
+                ctl, "_read_proc_version", return_value=("620.73.04", "open")
+            ), mock.patch.object(
+                ctl, "_get_held_nvidia_packages", return_value=[]
+            ) as mock_held, mock.patch.object(
+                ctl, "_get_prime_mode", return_value="on-demand"
+            ), mock.patch.object(
+                ctl, "requires_open_kernel", return_value=True
+            ), mock.patch.object(
+                ctl, "_read_live_params", return_value={}
+            ), mock.patch.object(
+                ctl, "_read_gpu_power_info", return_value=("enabled", True, "enabled")
+            ), mock.patch.object(
+                ctl, "_read_drm_params", return_value={"modeset": True, "fbdev": True}
+            ), mock.patch.object(
+                ctl, "_get_service_state", return_value=(False, False)
+            ), mock.patch.object(
+                ctl, "_get_secure_boot_enabled", return_value=False
+            ):
+                st1 = ctl.get_status(fast=True)
+                self.assertEqual(st1.installed_branch, "620-open")
+                self.assertEqual(mock_branches.call_count, 0)
+                self.assertEqual(mock_installed.call_count, 1)
+                self.assertEqual(mock_pkg.call_count, 1)
+                self.assertEqual(mock_policy.call_count, 1)
+                self.assertEqual(mock_held.call_count, 1)
+
+                st2 = ctl.get_status(fast=True)
+                self.assertEqual(st2.installed_branch, "620-open")
+                # fast=True second call must reuse cached metadata inside _meta_cache
+                self.assertEqual(mock_branches.call_count, 0)
+                self.assertEqual(mock_installed.call_count, 1)
+                self.assertEqual(mock_pkg.call_count, 1)
+                self.assertEqual(mock_policy.call_count, 1)
+                self.assertEqual(mock_held.call_count, 1)
+
+                ctl.invalidate_cache()
+                ctl.get_status(fast=True)
+                self.assertEqual(mock_branches.call_count, 0)
+                self.assertEqual(mock_installed.call_count, 2)
+                self.assertEqual(mock_pkg.call_count, 2)
+                self.assertEqual(mock_policy.call_count, 2)
+                self.assertEqual(mock_held.call_count, 2)
 
 
 class CliSmokeTests(unittest.TestCase):
@@ -469,7 +588,9 @@ class CliSmokeTests(unittest.TestCase):
             ["system", "flip-to-start", "--help"],
             ["nvidia", "--help"],
             ["nvidia", "status", "--help"],
+            ["nvidia", "job", "--help"],
             ["nvidia", "update", "--help"],
+            ["nvidia", "install", "--help"],
             ["nvidia", "rollback", "--help"],
             ["nvidia", "safe-mode", "--help"],
             ["nvidia", "guard-check", "--help"],

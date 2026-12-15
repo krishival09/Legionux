@@ -5,16 +5,26 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Callable
+import time
+from typing import Any, Callable
 
 import click
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 
 from legionctl import __version__
 from legionctl.cli_render import (
     fmt_bool,
     render_nvidia_branches,
     render_nvidia_history,
+    render_nvidia_job,
     render_nvidia_processes,
     render_nvidia_status,
     render_status,
@@ -530,18 +540,121 @@ def nv_history() -> None:
     render_nvidia_history(console, LegionClient().get_nvidia_history())
 
 
+def _run_nvidia_job_with_progress(
+    client: LegionClient,
+    action: str,
+    params: dict[str, Any],
+    title: str,
+    *,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=28),
+        TaskProgressColumn(),
+        TextColumn("[dim]{task.fields[detail]}"),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        task_id = progress.add_task(title, total=100.0, detail="starting...")
+
+        def _on_prog(st: dict[str, Any]) -> None:
+            pct = float(st.get("percent") or 0.0)
+            phase = str(st.get("phase") or "working")
+            drv_from = st.get("installed_driver") or "none"
+            drv_to = st.get("target_driver") or ""
+            hdr = f"{title} ({drv_from} -> {drv_to})" if drv_to else title
+            dl = st.get("download_text") or ""
+            cur = st.get("current_item") or ""
+            parts = [phase]
+            if dl:
+                parts.append(dl)
+            elif cur:
+                parts.append(str(cur)[:48])
+            progress.update(
+                task_id,
+                completed=max(0.0, min(100.0, pct)),
+                description=hdr,
+                detail=" | ".join(parts),
+            )
+
+        def _on_line(line: str) -> None:
+            if verbose:
+                progress.console.print(f"  [dim]{line}[/]")
+
+        return client.run_nvidia_job(
+            action,
+            params,
+            on_line=_on_line if verbose else None,
+            on_progress=_on_prog,
+        )
+
+
+@nvidia_grp.command("job")
+@click.option("--watch", is_flag=True, help="Live-watch a running NVIDIA job with a progress bar until finished.")
+@click.option("--json", "as_json", is_flag=True, help="Output raw job progress JSON.")
+def nv_job(watch: bool, as_json: bool) -> None:
+    """Show the currently running or most recent NVIDIA driver job and progress."""
+    client = LegionClient()
+    st = client.get_nvidia_job_status()
+    if as_json and not watch:
+        click.echo(json.dumps(st, indent=2))
+        return
+    if not watch or st.get("state") != "running":
+        if as_json:
+            click.echo(json.dumps(st, indent=2))
+        else:
+            render_nvidia_job(console, st)
+        return
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=28),
+        TaskProgressColumn(),
+        TextColumn("[dim]{task.fields[detail]}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task(f"NVIDIA {st.get('action')}", total=100.0, detail="watching...")
+        while True:
+            st = client.get_nvidia_job_status(job_id=st.get("job_id"), since=0)
+            pct = float(st.get("percent") or 0.0)
+            phase = str(st.get("phase") or "working")
+            drv_from = st.get("installed_driver") or "none"
+            drv_to = st.get("target_driver") or ""
+            desc = f"NVIDIA {st.get('action')} ({drv_from} -> {drv_to})" if drv_to else f"NVIDIA {st.get('action')}"
+            dl = st.get("download_text") or ""
+            cur = str(st.get("current_item") or "")
+            detail = " | ".join(x for x in (phase, dl or cur[:48]) if x)
+            progress.update(task_id, completed=max(0.0, min(100.0, pct)), description=desc, detail=detail)
+            if st.get("state") != "running":
+                break
+            time.sleep(0.25)
+
+    if as_json:
+        click.echo(json.dumps(st, indent=2))
+    else:
+        render_nvidia_job(console, st)
+
+
 @nvidia_grp.command("update")
 @click.option("--latest", is_flag=True, help="Upgrade to the newest compatible Ubuntu -open branch.")
 @click.option("--hold", "hold_after", is_flag=True, help="Pin driver packages via apt-mark hold after update.")
-def nv_update(latest: bool, hold_after: bool) -> None:
+@click.option("--verbose", is_flag=True, help="Stream raw APT/dpkg log lines alongside the progress bar.")
+def nv_update(latest: bool, hold_after: bool, verbose: bool) -> None:
     """Update NVIDIA driver from Ubuntu's official repositories (with pre-change snapshot)."""
     client = LegionClient()
 
     def _do() -> None:
-        res = client.run_nvidia_job(
+        res = _run_nvidia_job_with_progress(
+            client,
             "update",
             {"latest": latest, "hold": hold_after},
-            on_line=lambda line: click.echo(f"  {line}"),
+            "Updating NVIDIA driver",
+            verbose=verbose,
         )
         out = res.get("result") or {}
         console.print(
@@ -557,17 +670,20 @@ def nv_update(latest: bool, hold_after: bool) -> None:
 @click.option("--version", "target_version", default=None, help="Install specific Ubuntu APT version string.")
 @click.option("--hold", "hold_after", is_flag=True, help="Pin packages via apt-mark hold after install.")
 @click.option("--force-proprietary", is_flag=True, help="Allow non-open package even on Blackwell GPUs.")
+@click.option("--verbose", is_flag=True, help="Stream raw APT/dpkg log lines alongside the progress bar.")
 def nv_install(
     branch: str,
     target_version: str | None,
     hold_after: bool,
     force_proprietary: bool,
+    verbose: bool,
 ) -> None:
     """Install/switch to a specific Ubuntu NVIDIA branch (e.g. 620-open, 595-open, 580-open)."""
     client = LegionClient()
 
     def _do() -> None:
-        res = client.run_nvidia_job(
+        res = _run_nvidia_job_with_progress(
+            client,
             "install",
             {
                 "branch": branch,
@@ -575,7 +691,8 @@ def nv_install(
                 "hold": hold_after,
                 "force_proprietary": force_proprietary,
             },
-            on_line=lambda line: click.echo(f"  {line}"),
+            f"Installing NVIDIA {branch}",
+            verbose=verbose,
         )
         out = res.get("result") or {}
         console.print(
@@ -590,15 +707,18 @@ def nv_install(
 @click.argument("target", required=False)
 @click.option("--hold", is_flag=True, help="Hold the rolled-back driver packages afterwards.")
 @click.option("--restore-settings", is_flag=True, help="Restore saved PRIME & modprobe settings from snapshot.")
-def nv_rollback(target: str | None, hold: bool, restore_settings: bool) -> None:
+@click.option("--verbose", is_flag=True, help="Stream raw APT/dpkg log lines alongside the progress bar.")
+def nv_rollback(target: str | None, hold: bool, restore_settings: bool, verbose: bool) -> None:
     """Roll back to previous driver snapshot (#id, branch name, or last saved)."""
     client = LegionClient()
 
     def _do() -> None:
-        res = client.run_nvidia_job(
+        res = _run_nvidia_job_with_progress(
+            client,
             "rollback",
             {"target": target, "hold": hold, "restore_settings": restore_settings},
-            on_line=lambda line: click.echo(f"  {line}"),
+            "Rolling back NVIDIA driver",
+            verbose=verbose,
         )
         out = res.get("result") or {}
         console.print(
@@ -645,17 +765,19 @@ def nv_safe_mode(action: str, reason: str) -> None:
 
     def _do() -> None:
         if action == "on":
-            client.run_nvidia_job(
+            _run_nvidia_job_with_progress(
+                client,
                 "safe_mode_on",
                 {"reason": reason},
-                on_line=lambda line: click.echo(f"  {line}"),
+                "Enabling Safe Driver Mode",
             )
             console.print("[bold yellow]Safe Driver Mode ENABLED (iGPU fallback). Reboot to ensure clean display state.[/]")
         else:
-            client.run_nvidia_job(
+            _run_nvidia_job_with_progress(
+                client,
                 "safe_mode_off",
                 {},
-                on_line=lambda line: click.echo(f"  {line}"),
+                "Disabling Safe Driver Mode",
             )
             console.print("[bold green]Safe Driver Mode DISABLED. Reboot to re-enable the NVIDIA driver.[/]")
 
@@ -766,10 +888,11 @@ def nv_prime(profile: str) -> None:
 
 def _apply_modprobe_cli(params: dict[str, object], label: str) -> None:
     def _do() -> None:
-        LegionClient().run_nvidia_job(
+        _run_nvidia_job_with_progress(
+            LegionClient(),
             "modprobe_update",
             params,
-            on_line=lambda line: click.echo(f"  {line}"),
+            f"Applying {label}",
         )
         console.print(f"[green]{label} updated (reboot required).[/]")
 
@@ -831,10 +954,11 @@ def nv_reset_settings() -> None:
     """Remove LegionCtl NVIDIA modprobe drop-in back to Ubuntu defaults."""
     _run_action(
         lambda: (
-            LegionClient().run_nvidia_job(
+            _run_nvidia_job_with_progress(
+                LegionClient(),
                 "modprobe_reset",
                 {},
-                on_line=lambda line: click.echo(f"  {line}"),
+                "Resetting NVIDIA modprobe config",
             ),
             console.print("[green]Reset /etc/modprobe.d/99-legionctl-nvidia.conf to Ubuntu defaults (reboot required).[/]"),
         )

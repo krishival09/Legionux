@@ -332,11 +332,11 @@ class LegionClient:
         return int(res["level"])
 
     # --- NVIDIA Driver Management, Settings & Safe Mode ---
-    def get_nvidia_status(self) -> NvidiaDriverStatus:
+    def get_nvidia_status(self, fast: bool = False) -> NvidiaDriverStatus:
         raw = self._call_priv(
             "nvidia_status",
-            {},
-            lambda: self.nvidia.get_status().to_dict(),
+            {"fast": fast},
+            lambda: self.nvidia.get_status(fast=fast).to_dict(),
         )
         return NvidiaDriverStatus.from_dict(raw)
 
@@ -484,9 +484,17 @@ class LegionClient:
         params: dict[str, Any] | None = None,
         *,
         on_line: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
         wait: bool = True,
     ) -> dict[str, Any]:
         p = dict(params or {})
+
+        def _prog_cb(fields: dict[str, Any]) -> None:
+            if on_progress:
+                snap = dict(fields)
+                snap.setdefault("action", action)
+                snap.setdefault("state", "running")
+                on_progress(snap)
 
         def _direct() -> Any:
             if action in ("update", "install"):
@@ -497,6 +505,7 @@ class LegionClient:
                     hold_after=bool(p.get("hold", False)),
                     force_proprietary=bool(p.get("force_proprietary", False)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 )
             elif action == "rollback":
                 res = self.nvidia.rollback(
@@ -504,18 +513,21 @@ class LegionClient:
                     hold=bool(p.get("hold", False)),
                     restore_settings=bool(p.get("restore_settings", False)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 )
             elif action == "safe_mode_on":
                 res = self.nvidia.enable_safe_mode(
                     str(p.get("reason") or "Manual Safe Driver Mode activation"),
                     update_initramfs=bool(p.get("update_initramfs", True)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 ).to_dict()
             elif action == "safe_mode_off":
                 res = self.nvidia.disable_safe_mode(
                     restore_prime=p.get("restore_prime"),
                     update_initramfs=bool(p.get("update_initramfs", True)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 ).to_dict()
             elif action == "modprobe_update":
                 res = self.nvidia.update_modprobe_config(
@@ -528,15 +540,17 @@ class LegionClient:
                     drm_fbdev=p.get("drm_fbdev"),
                     update_initramfs=bool(p.get("update_initramfs", True)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 )
             elif action == "modprobe_reset":
                 res = self.nvidia.reset_modprobe_config(
                     update_initramfs=bool(p.get("update_initramfs", True)),
                     log_cb=on_line,
+                    progress_cb=_prog_cb,
                 )
             else:
                 raise ValueError(f"Unknown NVIDIA driver job action: {action}")
-            return {"job_id": "direct", "action": action, "state": "ok", "result": res}
+            return {"job_id": "direct", "action": action, "state": "ok", "percent": 100.0, "result": res}
 
         if not self.socket_path.exists():
             return _direct()
@@ -549,6 +563,8 @@ class LegionClient:
                 return _direct()
             raise
 
+        if on_progress:
+            on_progress(started)
         if not wait:
             return started
 
@@ -559,6 +575,8 @@ class LegionClient:
             for line in st.get("logs") or []:
                 if on_line:
                     on_line(line)
+            if on_progress:
+                on_progress(st)
             offset = int(st.get("next_offset", offset))
             if st["state"] == "ok":
                 return st
@@ -574,4 +592,4 @@ class LegionClient:
                 if err_type == "ValueError":
                     raise ValueError(msg)
                 raise RuntimeError(msg)
-            time.sleep(0.4)
+            time.sleep(0.25)

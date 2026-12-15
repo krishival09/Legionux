@@ -159,7 +159,9 @@ class LegionDaemon:
     def _start_driver_job(
         self,
         action: str,
-        worker_fn: Callable[[Callable[[str], None]], Any],
+        worker_fn: Callable[[Callable[[str], None], Callable[[dict[str, Any]], None]], Any],
+        *,
+        target_driver: str | None = None,
     ) -> dict[str, Any]:
         with self._driver_job_lock:
             if self._active_driver_job_id:
@@ -168,11 +170,25 @@ class LegionDaemon:
                     raise RuntimeError(
                         f"Another NVIDIA driver job ({active['action']}) is already running."
                     )
+            _pkg, _br, _ver = self.nvidia._detect_installed_driver_pkg()
+            installed_label = f"{_br} ({_ver})" if _br and _ver else (_pkg or "none")
             job_id = uuid.uuid4().hex[:12]
             job: dict[str, Any] = {
                 "job_id": job_id,
                 "action": action,
                 "state": "running",
+                "phase": "Starting job",
+                "percent": 0.0,
+                "current_item": None,
+                "detail": None,
+                "installed_driver": installed_label,
+                "target_driver": target_driver,
+                "download_done_bytes": 0,
+                "download_total_bytes": 0,
+                "download_text": None,
+                "download_speed_text": None,
+                "started_mono": time.monotonic(),
+                "finished_mono": None,
                 "logs": [],
                 "result": None,
                 "error": None,
@@ -191,13 +207,34 @@ class LegionDaemon:
             except OSError:
                 pass
 
+        def _progress(fields: dict[str, Any]) -> None:
+            with self._driver_job_lock:
+                for k in (
+                    "phase",
+                    "percent",
+                    "current_item",
+                    "detail",
+                    "installed_driver",
+                    "target_driver",
+                    "download_done_bytes",
+                    "download_total_bytes",
+                    "download_text",
+                    "download_speed_text",
+                ):
+                    if k in fields and fields[k] is not None:
+                        job[k] = fields[k]
+
         def _runner() -> None:
             _append(f"=== NVIDIA driver job '{action}' ({job_id}) started ===")
             try:
-                res = worker_fn(_append)
+                res = worker_fn(_append, _progress)
                 with self._driver_job_lock:
                     job["result"] = res
                     job["state"] = "ok"
+                    job["percent"] = 100.0
+                    if not job.get("phase"):
+                        job["phase"] = "Completed"
+                    job["finished_mono"] = time.monotonic()
                 _append(f"=== NVIDIA driver job '{action}' completed ===")
             except Exception as exc:
                 _append(f"ERROR ({type(exc).__name__}): {exc}")
@@ -205,29 +242,57 @@ class LegionDaemon:
                     job["error"] = str(exc)
                     job["error_type"] = type(exc).__name__
                     job["state"] = "failed"
+                    job["phase"] = "Failed"
+                    job["finished_mono"] = time.monotonic()
             finally:
                 with self._driver_job_lock:
                     if self._active_driver_job_id == job_id:
                         self._active_driver_job_id = None
 
         threading.Thread(target=_runner, daemon=True).start()
-        return {"job_id": job_id, "action": action, "state": "running"}
+        return self._get_driver_job_status(job_id=job_id, since=0, include_logs=False)
 
-    def _get_driver_job_status(self, job_id: str | None = None, since: int = 0) -> dict[str, Any]:
+    def _get_driver_job_status(
+        self,
+        job_id: str | None = None,
+        since: int = 0,
+        *,
+        include_logs: bool = True,
+    ) -> dict[str, Any]:
         with self._driver_job_lock:
             jid = job_id or self._active_driver_job_id
             if jid is None and self._driver_jobs:
                 jid = list(self._driver_jobs.keys())[-1]
             if not jid or jid not in self._driver_jobs:
-                return {"job_id": None, "state": "idle", "logs": [], "next_offset": 0}
+                return {
+                    "job_id": None,
+                    "state": "idle",
+                    "phase": "idle",
+                    "percent": 0.0,
+                    "logs": [],
+                    "next_offset": 0,
+                }
             job = self._driver_jobs[jid]
             logs = job["logs"]
             idx = max(0, min(len(logs), int(since)))
+            end_mono = job["finished_mono"] or time.monotonic()
+            elapsed = round(max(0.0, end_mono - job["started_mono"]), 1)
             return {
                 "job_id": job["job_id"],
                 "action": job["action"],
                 "state": job["state"],
-                "logs": list(logs[idx:]),
+                "phase": job["phase"],
+                "percent": job["percent"],
+                "current_item": job["current_item"],
+                "detail": job["detail"],
+                "installed_driver": job["installed_driver"],
+                "target_driver": job["target_driver"],
+                "download_done_bytes": job["download_done_bytes"],
+                "download_total_bytes": job["download_total_bytes"],
+                "download_text": job["download_text"],
+                "download_speed_text": job["download_speed_text"],
+                "elapsed_s": elapsed,
+                "logs": list(logs[idx:]) if include_logs else [],
                 "next_offset": len(logs),
                 "result": job["result"],
                 "error": job["error"],
@@ -372,7 +437,9 @@ class LegionDaemon:
 
             # --- NVIDIA Driver Management & Settings ---
             if method == "nvidia_status":
-                return self.nvidia.get_status().to_dict()
+                st = self.nvidia.get_status(fast=bool(params.get("fast", False))).to_dict()
+                st["active_job"] = self._get_driver_job_status(include_logs=False)
+                return st
             if method == "nvidia_list":
                 branches = self.nvidia.list_branches(
                     include_server=bool(params.get("include_server", False)),
@@ -430,47 +497,54 @@ class LegionDaemon:
                 if action in ("update", "install"):
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.install_or_update(
+                        lambda log_cb, prog_cb: self.nvidia.install_or_update(
                             target_branch=p.get("branch"),
                             latest=bool(p.get("latest", False)),
                             target_version=p.get("version"),
                             hold_after=bool(p.get("hold", False)),
                             force_proprietary=bool(p.get("force_proprietary", False)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ),
+                        target_driver=p.get("branch"),
                     )
                 if action == "rollback":
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.rollback(
+                        lambda log_cb, prog_cb: self.nvidia.rollback(
                             target=p.get("target"),
                             hold=bool(p.get("hold", False)),
                             restore_settings=bool(p.get("restore_settings", False)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ),
+                        target_driver=p.get("target"),
                     )
                 if action == "safe_mode_on":
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.enable_safe_mode(
+                        lambda log_cb, prog_cb: self.nvidia.enable_safe_mode(
                             str(p.get("reason") or "Manual Safe Driver Mode activation"),
                             update_initramfs=bool(p.get("update_initramfs", True)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ).to_dict(),
+                        target_driver="amdgpu (iGPU)",
                     )
                 if action == "safe_mode_off":
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.disable_safe_mode(
+                        lambda log_cb, prog_cb: self.nvidia.disable_safe_mode(
                             restore_prime=p.get("restore_prime"),
                             update_initramfs=bool(p.get("update_initramfs", True)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ).to_dict(),
                     )
                 if action == "modprobe_update":
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.update_modprobe_config(
+                        lambda log_cb, prog_cb: self.nvidia.update_modprobe_config(
                             dynamic_power_management=p.get("dynamic_power_management"),
                             dynamic_power_vram_threshold=p.get("dynamic_power_vram_threshold"),
                             enable_s0ix=p.get("enable_s0ix"),
@@ -480,14 +554,16 @@ class LegionDaemon:
                             drm_fbdev=p.get("drm_fbdev"),
                             update_initramfs=bool(p.get("update_initramfs", True)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ),
                     )
                 if action == "modprobe_reset":
                     return self._start_driver_job(
                         action,
-                        lambda log_cb: self.nvidia.reset_modprobe_config(
+                        lambda log_cb, prog_cb: self.nvidia.reset_modprobe_config(
                             update_initramfs=bool(p.get("update_initramfs", True)),
                             log_cb=log_cb,
+                            progress_cb=prog_cb,
                         ),
                     )
                 raise ValueError(f"Unknown NVIDIA driver job action: {action}")
