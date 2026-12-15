@@ -201,8 +201,8 @@ class GpuController:
     def _decode_working_mode(gsync: int | None, igpu: int | None) -> str | None:
         if gsync is None and igpu is None:
             return None
-        # Lenovo GameZone: GSyncStatus == 0 -> dGPU-Only (MUX direct); == 1 -> Hybrid
-        if gsync == 0:
+        # Live RGCN34WW polarity: GSyncState Off (0) = Hybrid; On (1) = dGPU-Only (MUX direct)
+        if gsync == 1:
             return "dgpu-only (reboot if changed)"
         if igpu == 1:
             return "igpu-only"
@@ -265,19 +265,19 @@ class GpuController:
             )
         m = mode.strip().lower()
         if m in ("hybrid", "default"):
-            write_text(ext / "gsync_status", "1")
+            write_text(ext / "gsync_status", "0")
             write_text(ext / "igpu_mode", "0")
             return "hybrid (reboot required if switching from dGPU-only)"
         if m in ("dgpu", "dgpu-only", "discrete", "gsync"):
             write_text(ext / "igpu_mode", "0")
-            write_text(ext / "gsync_status", "0")
+            write_text(ext / "gsync_status", "1")
             return "dgpu-only (reboot required to switch MUX)"
         if m in ("igpu", "igpu-only"):
-            write_text(ext / "gsync_status", "1")
+            write_text(ext / "gsync_status", "0")
             write_text(ext / "igpu_mode", "1")
             return "igpu-only (reboot may be required)"
         if m in ("auto", "hybrid-auto"):
-            write_text(ext / "gsync_status", "1")
+            write_text(ext / "gsync_status", "0")
             write_text(ext / "igpu_mode", "2")
             return "hybrid-auto"
         raise ValueError(f"Unknown GPU mode '{mode}'. Valid: hybrid, dgpu, igpu, auto")

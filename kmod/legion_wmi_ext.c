@@ -40,10 +40,16 @@ MODULE_LICENSE("GPL");
 #define GZ_IS_SUPPORT_OD	49
 #define GZ_GET_OD_STATUS	50
 #define GZ_SET_OD_STATUS	51
+#define GZ_SET_SMARTFAN_MODE	44
 #define GZ_GET_SMARTFAN_MODE	45
 #define GZ_IS_SUPPORT_IGPU	63
 #define GZ_GET_IGPU_STATUS	64
 #define GZ_SET_IGPU_STATUS	65
+
+/* LENOVO_FAN_METHOD WMI Method IDs */
+#define FAN_GET_FULLSPEED	1
+#define FAN_SET_FULLSPEED	2
+#define FAN_SET_TABLE		6
 
 /* LENOVO_OTHER_METHOD WMI Method IDs */
 #define OTHER_GET_FEATURE_VALUE	17
@@ -74,6 +80,7 @@ static DEFINE_MUTEX(legion_wmi_lock);
 static struct kobject *legion_kobj;
 static acpi_handle vpc_handle;
 static u32 raw_feature_id = CAP_FAN_FULL_SPEED;
+static u16 active_fan_steps[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
 
 struct wmi_args_1u32 {
 	u32 arg0;
@@ -82,6 +89,14 @@ struct wmi_args_1u32 {
 struct wmi_args_2u32 {
 	u32 arg0;
 	u32 arg1;
+} __packed;
+
+struct legion_nb_fan_table {
+	u8 fstm;	/* 1 = Custom Fan Table */
+	u8 fsid;	/* 1 */
+	u32 fstl;	/* 10 */
+	u16 fss[10];	/* step indices 1..10 */
+	u8 pad[38];	/* zero-padded to 64 bytes */
 } __packed;
 
 static int eval_wmi_u32(const char *guid, u32 method_id,
@@ -134,10 +149,17 @@ static int gz_get(u32 method_id, u32 *val)
 
 static int gz_set(u32 method_id, u32 val)
 {
-	struct wmi_args_1u32 args = { .arg0 = val };
-	u32 out = 0;
+	struct wmi_args_2u32 args = { .arg0 = val, .arg1 = 0 };
 
-	return eval_wmi_u32(LEGION_GAMEZONE_GUID, method_id, &args, sizeof(args), &out);
+	return eval_wmi_u32(LEGION_GAMEZONE_GUID, method_id, &args, sizeof(args), NULL);
+}
+
+static void ensure_custom_mode(void)
+{
+	u32 mode = 0;
+
+	if (gz_get(GZ_GET_SMARTFAN_MODE, &mode) != 0 || mode != 0xFFU)
+		gz_set(GZ_SET_SMARTFAN_MODE, 0xFFU);
 }
 
 static u32 resolve_cap_id(u32 cap_id, bool for_write)
@@ -246,7 +268,127 @@ static ssize_t _name##_store(struct kobject *kobj, struct kobj_attribute *attr,	
 }										\
 static struct kobj_attribute attr_##_name = __ATTR_RW(_name)
 
-DEFINE_OTHER_CAP_ATTR(fan_full_speed, CAP_FAN_FULL_SPEED, 0, 1);
+/* Fan Full Speed: LENOVO_FAN_METHOD (1/2) + LENOVO_OTHER_METHOD (0x04020000) */
+static ssize_t fan_full_speed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 val = 0;
+	int ret;
+
+	ret = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_GET_FULLSPEED, NULL, 0, &val);
+	if (ret == 0)
+		return sysfs_emit(buf, "%u\n", val);
+
+	ret = other_get_feature(CAP_FAN_FULL_SPEED, &val);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t fan_full_speed_store(struct kobject *kobj, struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct wmi_args_2u32 args2 = { .arg0 = 0, .arg1 = 0 };
+	u32 val;
+	int ret1, ret2;
+
+	if (kstrtou32(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	if (val == 1)
+		ensure_custom_mode();
+
+	args2.arg0 = val;
+	ret1 = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_SET_FULLSPEED,
+			    &args2, sizeof(args2), NULL);
+	ret2 = other_set_feature(CAP_FAN_FULL_SPEED, val);
+	if (ret1 && ret2)
+		return ret1;
+	return count;
+}
+static struct kobj_attribute attr_fan_full_speed = __ATTR_RW(fan_full_speed);
+
+/* Fan Table: 10 hardware step indices (1..10) sent via LENOVO_FAN_METHOD Fan_Set_Table (6) */
+static ssize_t fan_table_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u %u\n",
+			  active_fan_steps[0], active_fan_steps[1],
+			  active_fan_steps[2], active_fan_steps[3],
+			  active_fan_steps[4], active_fan_steps[5],
+			  active_fan_steps[6], active_fan_steps[7],
+			  active_fan_steps[8], active_fan_steps[9]);
+}
+
+static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	char kbuf[128];
+	char *p, *tok;
+	u16 steps[10];
+	int n = 0;
+	int i, ret;
+	struct wmi_args_2u32 fs_off = { .arg0 = 0, .arg1 = 0 };
+	struct legion_nb_fan_table tbl;
+
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+
+	memcpy(kbuf, buf, count);
+	kbuf[count] = '\0';
+	p = strim(kbuf);
+
+	for (i = 0; p[i]; i++) {
+		if (p[i] == ',')
+			p[i] = ' ';
+	}
+
+	if (strcmp(p, "auto") == 0 || strcmp(p, "reset") == 0 || strcmp(p, "0") == 0) {
+		for (i = 0; i < 10; i++)
+			steps[i] = (u16)(i + 1);
+	} else {
+		while ((tok = strsep(&p, " \t")) != NULL) {
+			u16 val;
+
+			if (*tok == '\0')
+				continue;
+			if (n >= 10 || kstrtou16(tok, 10, &val))
+				return -EINVAL;
+			if (val < 1)
+				val = 1;
+			if (val > 10)
+				val = 10;
+			steps[n++] = val;
+		}
+		if (n == 1) {
+			for (i = 1; i < 10; i++)
+				steps[i] = steps[0];
+		} else if (n != 10) {
+			return -EINVAL;
+		}
+	}
+
+	ensure_custom_mode();
+	eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_SET_FULLSPEED,
+		     &fs_off, sizeof(fs_off), NULL);
+	other_set_feature(CAP_FAN_FULL_SPEED, 0);
+
+	BUILD_BUG_ON(sizeof(tbl) != 64);
+	memset(&tbl, 0, sizeof(tbl));
+	tbl.fstm = 1;
+	tbl.fsid = 1;
+	tbl.fstl = 10;
+	for (i = 0; i < 10; i++)
+		tbl.fss[i] = steps[i];
+
+	ret = eval_wmi_u32(LEGION_FAN_METHOD_GUID, FAN_SET_TABLE,
+			   &tbl, sizeof(tbl), NULL);
+	if (ret)
+		return ret;
+
+	memcpy(active_fan_steps, steps, sizeof(active_fan_steps));
+	return count;
+}
+static struct kobj_attribute attr_fan_table = __ATTR_RW(fan_table);
+
 DEFINE_OTHER_CAP_ATTR(flip_to_start, CAP_FLIP_TO_START, 0, 1);
 DEFINE_OTHER_CAP_ATTR(cpu_temp_limit, CAP_CPU_TEMP_LIMIT, 60, 105);
 DEFINE_OTHER_CAP_ATTR(apu_sppt_limit, CAP_APU_SPPT_LIMIT, 10, 200);
@@ -461,6 +603,7 @@ static struct kobj_attribute attr_capabilities = __ATTR_RO(capabilities);
 static struct attribute *legion_attrs[] = {
 	&attr_capabilities.attr,
 	&attr_fan_full_speed.attr,
+	&attr_fan_table.attr,
 	&attr_overdrive.attr,
 	&attr_gsync_status.attr,
 	&attr_igpu_mode.attr,

@@ -40,6 +40,24 @@ KERNEL_TO_FRIENDLY = {
     "custom": "custom",
 }
 
+# Exact 10 hardware speed steps (RPM) extracted from Legion Space SEThermalModePlugin.log.logdat
+LEGION_FAN_STEP_RPMS = [1800, 2000, 2100, 2300, 2500, 3000, 3500, 4000, 4900, 5400]
+
+
+def rpm_to_step(rpm: int) -> int:
+    """Map target RPM to 1-based Legion EC hardware step (1..10)."""
+    best_idx = min(
+        range(len(LEGION_FAN_STEP_RPMS)),
+        key=lambda i: (abs(LEGION_FAN_STEP_RPMS[i] - rpm), i),
+    )
+    return best_idx + 1
+
+
+def step_to_rpm(step: int) -> int:
+    """Map 1-based Legion EC hardware step (1..10) to nominal RPM."""
+    idx = max(0, min(len(LEGION_FAN_STEP_RPMS) - 1, int(step) - 1))
+    return LEGION_FAN_STEP_RPMS[idx]
+
 
 @dataclass
 class PowerLimitAttr:
@@ -147,18 +165,38 @@ class PowerFanController:
         hw = find_hwmon("lenovo_wmi_other")
         if not hw:
             return []
+
+        ext_target_rpm: int | None = None
+        ext = find_ext_module()
+        if ext and (ext / "fan_table").exists():
+            cur_mode, _, _ = self.get_thermal_mode()
+            txt = read_text(ext / "fan_table")
+            if txt and cur_mode == "custom":
+                try:
+                    steps = [int(x) for x in txt.split()]
+                    if len(steps) == 10:
+                        if len(set(steps)) == 1:
+                            ext_target_rpm = step_to_rpm(steps[0])
+                        elif steps != list(range(1, 11)):
+                            ext_target_rpm = step_to_rpm(max(steps))
+                except ValueError:
+                    pass
+
         labels = {1: "CPU Fan", 2: "GPU Fan", 3: "System Fan"}
         fans: list[FanChannelStatus] = []
         for idx in (1, 2, 3):
             inp = hw / f"fan{idx}_input"
             if not inp.exists():
                 continue
+            tgt = read_int(hw / f"fan{idx}_target")
+            if (tgt is None or tgt == 0) and ext_target_rpm is not None:
+                tgt = ext_target_rpm
             fans.append(
                 FanChannelStatus(
                     index=idx,
                     label=labels.get(idx, f"Fan {idx}"),
                     rpm=read_int(inp),
-                    target_rpm=read_int(hw / f"fan{idx}_target"),
+                    target_rpm=tgt,
                     min_rpm=read_int(hw / f"fan{idx}_min"),
                     max_rpm=read_int(hw / f"fan{idx}_max"),
                 )
@@ -166,37 +204,60 @@ class PowerFanController:
         return fans
 
     def set_fan_target(self, fan_index: int, rpm: int, ensure_custom: bool = True) -> None:
+        if rpm == 0:
+            self.set_fans_auto()
+            return
+
         hw = find_hwmon("lenovo_wmi_other")
-        if not hw:
-            raise HardwareUnsupportedError("lenovo_wmi_other hwmon not found")
-        target_path = hw / f"fan{fan_index}_target"
-        if not target_path.exists():
-            raise HardwareUnsupportedError(f"Fan {fan_index} target control not available")
+        ext = find_ext_module()
+        has_fan_table = ext is not None and (ext / "fan_table").exists()
+        if not hw and not has_fan_table:
+            raise HardwareUnsupportedError("No fan control interface found")
 
-        if rpm != 0:
-            min_rpm = read_int(hw / f"fan{fan_index}_min") or 1800
-            max_rpm = read_int(hw / f"fan{fan_index}_max") or 5400
-            rpm = max(min_rpm, min(max_rpm, int(rpm)))
-            # Snap to fan_div (usually 100 RPM)
-            div = read_int(hw / f"fan{fan_index}_div") or 100
-            if div > 1:
-                rpm = int(round(rpm / div) * div)
-                rpm = max(min_rpm, min(max_rpm, rpm))
-            if ensure_custom:
-                cur_mode, _, choices = self.get_thermal_mode()
-                if cur_mode != "custom" and "custom" in choices:
-                    self.set_thermal_mode("custom")
+        min_rpm = (read_int(hw / f"fan{fan_index}_min") if hw else None) or 1800
+        max_rpm = (read_int(hw / f"fan{fan_index}_max") if hw else None) or 5400
+        rpm = max(min_rpm, min(max_rpm, int(rpm)))
+        div = (read_int(hw / f"fan{fan_index}_div") if hw else None) or 100
+        if div > 1:
+            rpm = int(round(rpm / div) * div)
+            rpm = max(min_rpm, min(max_rpm, rpm))
 
-        write_text(target_path, str(rpm))
+        if ensure_custom:
+            cur_mode, _, choices = self.get_thermal_mode()
+            if cur_mode != "custom" and "custom" in choices:
+                self.set_thermal_mode("custom")
+
+        if has_fan_table:
+            step = rpm_to_step(rpm)
+            write_text(ext / "fan_table", str(step))
+
+        if hw and (hw / f"fan{fan_index}_target").exists():
+            if has_fan_table:
+                try:
+                    write_text(hw / f"fan{fan_index}_target", str(rpm))
+                except Exception:
+                    pass
+            else:
+                write_text(hw / f"fan{fan_index}_target", str(rpm))
+
+    def set_fan_table_steps(self, steps: list[int], ensure_custom: bool = True) -> list[int]:
+        ext = find_ext_module()
+        if not ext or not (ext / "fan_table").exists():
+            raise HardwareUnsupportedError(
+                "legion_wmi_ext fan_table not loaded. Run scripts/install-system.sh first."
+            )
+        if len(steps) != 10:
+            raise ValueError("Fan table requires exactly 10 step indices (1..10).")
+        clamped = [max(1, min(10, int(s))) for s in steps]
+        if ensure_custom:
+            cur_mode, _, choices = self.get_thermal_mode()
+            if cur_mode != "custom" and "custom" in choices:
+                self.set_thermal_mode("custom")
+        write_text(ext / "fan_table", " ".join(str(s) for s in clamped))
+        return clamped
 
     def set_fans_auto(self) -> None:
         hw = find_hwmon("lenovo_wmi_other")
-        if not hw:
-            raise HardwareUnsupportedError("lenovo_wmi_other hwmon not found")
-        for idx in (1, 2, 3):
-            p = hw / f"fan{idx}_target"
-            if p.exists():
-                write_text(p, "0")
         ext = find_ext_module()
         if ext and (ext / "fan_full_speed").exists():
             try:
@@ -204,6 +265,16 @@ class PowerFanController:
                     write_text(ext / "fan_full_speed", "0")
             except Exception:
                 pass
+        if ext and (ext / "fan_table").exists():
+            write_text(ext / "fan_table", "auto")
+        if hw:
+            for idx in (1, 2, 3):
+                p = hw / f"fan{idx}_target"
+                if p.exists():
+                    try:
+                        write_text(p, "0")
+                    except Exception:
+                        pass
 
     def get_fan_full_speed(self) -> bool | None:
         ext = find_ext_module()
@@ -218,6 +289,10 @@ class PowerFanController:
             raise HardwareUnsupportedError(
                 "legion_wmi_ext kernel module not loaded. Run scripts/install-system.sh to unlock Fan Full Speed."
             )
+        if enabled:
+            cur_mode, _, choices = self.get_thermal_mode()
+            if cur_mode != "custom" and "custom" in choices:
+                self.set_thermal_mode("custom")
         write_text(ext / "fan_full_speed", "1" if enabled else "0")
 
     def get_cpu_limits(self) -> dict[str, PowerLimitAttr]:
@@ -313,6 +388,7 @@ class FanCurveEngine:
         self._last_gpu_temp: float | None = None
         self._last_cpu_rpm: int | None = None
         self._last_gpu_rpm: int | None = None
+        self._last_ec_step: int | None = None
 
     @staticmethod
     def interpolate(points: list[FanCurvePoint], temp_c: float) -> int:
@@ -376,8 +452,24 @@ class FanCurveEngine:
         self, pf: PowerFanController, cpu_temp: float | None, gpu_temp: float | None
     ) -> dict[str, Any]:
         cpu_rpm, gpu_rpm = self.compute_targets(cpu_temp, gpu_temp)
-        if cpu_rpm is not None:
-            pf.set_fan_target(1, cpu_rpm, ensure_custom=True)
-        if gpu_rpm is not None:
-            pf.set_fan_target(2, gpu_rpm, ensure_custom=True)
-        return {"cpu_target_rpm": cpu_rpm, "gpu_target_rpm": gpu_rpm}
+        target_rpm = max(cpu_rpm or 0, gpu_rpm or 0)
+        ext = find_ext_module()
+        if target_rpm > 0:
+            if ext and (ext / "fan_table").exists():
+                step = rpm_to_step(target_rpm)
+                if step != self._last_ec_step:
+                    cur_mode, _, choices = pf.get_thermal_mode()
+                    if cur_mode != "custom" and "custom" in choices:
+                        pf.set_thermal_mode("custom")
+                    write_text(ext / "fan_table", str(step))
+                    self._last_ec_step = step
+            else:
+                if cpu_rpm is not None:
+                    pf.set_fan_target(1, cpu_rpm, ensure_custom=True)
+                if gpu_rpm is not None:
+                    pf.set_fan_target(2, gpu_rpm, ensure_custom=True)
+        return {
+            "cpu_target_rpm": cpu_rpm,
+            "gpu_target_rpm": gpu_rpm,
+            "ec_step": self._last_ec_step,
+        }

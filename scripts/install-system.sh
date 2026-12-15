@@ -83,6 +83,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable --now legionctld.service
+systemctl restart legionctld.service
 
 echo "[4/4] Verifying installation..."
 if [[ "$KMOD_LOADED" -eq 1 && -r /sys/kernel/legion_wmi_ext/capabilities ]]; then
