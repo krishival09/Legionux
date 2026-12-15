@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import threading
 from dataclasses import dataclass
+from typing import Any
 
 from legionctl.config import DEFAULT_GPU_OC_MAX_CORE_MHZ, DEFAULT_GPU_OC_MAX_MEM_MHZ
-from legionctl.core.sysfs import (
-    HardwarePermissionError,
-    HardwareUnsupportedError,
-    find_ext_module,
-    read_int,
-    write_text,
-)
+from legionctl.core.sysfs import find_ext_module, read_int, write_text
+from legionctl.errors import HardwarePermissionError, HardwareUnsupportedError
 
 # NVML return codes
 NVML_SUCCESS = 0
@@ -65,27 +63,94 @@ class GpuStatus:
     wmi_gpu_to_cpu_boost_w: int | None
     ext_module_loaded: bool
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GpuStatus":
+        return cls(
+            name=data.get("name"),
+            driver_version=data.get("driver_version"),
+            temp_c=data.get("temp_c"),
+            power_draw_w=data.get("power_draw_w"),
+            power_limit_w=data.get("power_limit_w"),
+            power_default_w=data.get("power_default_w"),
+            power_min_w=data.get("power_min_w"),
+            power_max_w=data.get("power_max_w"),
+            gpu_clock_mhz=data.get("gpu_clock_mhz"),
+            mem_clock_mhz=data.get("mem_clock_mhz"),
+            gpu_util_pct=data.get("gpu_util_pct"),
+            mem_used_mb=data.get("mem_used_mb"),
+            mem_total_mb=data.get("mem_total_mb"),
+            pstate=data.get("pstate"),
+            core_offset_mhz=data.get("core_offset_mhz"),
+            mem_offset_mhz=data.get("mem_offset_mhz"),
+            max_core_offset_mhz=int(data.get("max_core_offset_mhz", DEFAULT_GPU_OC_MAX_CORE_MHZ)),
+            max_mem_offset_mhz=int(data.get("max_mem_offset_mhz", DEFAULT_GPU_OC_MAX_MEM_MHZ)),
+            gsync_status=data.get("gsync_status"),
+            igpu_mode=data.get("igpu_mode"),
+            gpu_working_mode=data.get("gpu_working_mode"),
+            wmi_ctgp_w=data.get("wmi_ctgp_w"),
+            wmi_power_boost_w=data.get("wmi_power_boost_w"),
+            wmi_temp_limit_c=data.get("wmi_temp_limit_c"),
+            wmi_gpu_to_cpu_boost_w=data.get("wmi_gpu_to_cpu_boost_w"),
+            ext_module_loaded=bool(data.get("ext_module_loaded", False)),
+        )
+
+
+class _PersistentNvml:
+    """Thread-safe process-wide NVML library & device handle manager."""
+
+    _lock = threading.Lock()
+    _lib: ctypes.CDLL | None = None
+    _dev = ctypes.c_void_p()
+    _initialized = False
+    _atexit_registered = False
+
+    @classmethod
+    def acquire(cls) -> tuple[ctypes.CDLL | None, ctypes.c_void_p, bool]:
+        with cls._lock:
+            if not cls._atexit_registered:
+                atexit.register(cls.shutdown)
+                cls._atexit_registered = True
+            if cls._initialized and cls._lib is not None:
+                # Quick health probe in case the GPU transitioned across RTD3 suspend
+                u = ctypes.c_uint()
+                if cls._lib.nvmlDeviceGetTemperature(cls._dev, NVML_TEMPERATURE_GPU, ctypes.byref(u)) == NVML_SUCCESS:
+                    return cls._lib, cls._dev, True
+                try:
+                    cls._lib.nvmlShutdown()
+                except Exception:
+                    pass
+                cls._initialized = False
+            try:
+                if cls._lib is None:
+                    cls._lib = ctypes.CDLL("libnvidia-ml.so.1")
+                if cls._lib.nvmlInit_v2() == NVML_SUCCESS:
+                    dev = ctypes.c_void_p()
+                    if cls._lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) == NVML_SUCCESS:
+                        cls._dev = dev
+                        cls._initialized = True
+                        return cls._lib, cls._dev, True
+            except OSError:
+                cls._lib = None
+            cls._initialized = False
+            return None, ctypes.c_void_p(), False
+
+    @classmethod
+    def shutdown(cls) -> None:
+        with cls._lock:
+            if cls._lib is not None and cls._initialized:
+                try:
+                    cls._lib.nvmlShutdown()
+                except Exception:
+                    pass
+                cls._initialized = False
+
 
 class _NvmlSession:
     def __init__(self) -> None:
-        self.lib: ctypes.CDLL | None = None
-        self.dev = ctypes.c_void_p()
-        self.ok = False
-        try:
-            self.lib = ctypes.CDLL("libnvidia-ml.so.1")
-            if self.lib.nvmlInit_v2() == NVML_SUCCESS:
-                if self.lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.dev)) == NVML_SUCCESS:
-                    self.ok = True
-        except OSError:
-            self.lib = None
+        self.lib, self.dev, self.ok = _PersistentNvml.acquire()
 
     def close(self) -> None:
-        if self.lib and self.ok:
-            try:
-                self.lib.nvmlShutdown()
-            except Exception:
-                pass
-            self.ok = False
+        self.ok = False
 
     def __enter__(self) -> "_NvmlSession":
         return self
@@ -107,6 +172,15 @@ def _check_nvml_rc(rc: int, op: str) -> None:
 
 
 class GpuController:
+    def get_temp_c(self) -> int | None:
+        """Fast GPU temperature read via NVML without sysfs or WMI evaluations."""
+        with _NvmlSession() as nv:
+            if nv.ok and nv.lib:
+                u = ctypes.c_uint()
+                if nv.lib.nvmlDeviceGetTemperature(nv.dev, NVML_TEMPERATURE_GPU, ctypes.byref(u)) == NVML_SUCCESS:
+                    return int(u.value)
+        return None
+
     def get_status(self) -> GpuStatus:
         name = driver = pstate = None
         temp_c = gpu_clk = mem_clk = gpu_util = mem_used = mem_total = None

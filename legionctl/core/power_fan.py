@@ -1,4 +1,4 @@
-"""Thermal modes, CPU power/temp limits, fan speed control, and custom fan curves."""
+"""Thermal modes, CPU power/temp limits, and hardware fan speed control."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from legionctl.config import FanCurveConfig, FanCurvePoint
+from legionctl.core.fan_curve import (
+    LEGION_FAN_STEP_RPMS,
+    FanCurveEngine,
+    rpm_to_step,
+    step_to_rpm,
+)
 from legionctl.core.sysfs import (
-    HardwareUnsupportedError,
     find_ext_module,
     find_hwmon,
     find_lenovo_fw_attrs,
@@ -19,6 +23,22 @@ from legionctl.core.sysfs import (
     read_text,
     write_text,
 )
+from legionctl.errors import HardwarePolicyError, HardwareUnsupportedError
+
+__all__ = [
+    "AC_REQUIRED_MODES",
+    "BATTERY_ALLOWED_MODES",
+    "FanChannelStatus",
+    "FanCurveEngine",
+    "KERNEL_TO_FRIENDLY",
+    "LEGION_FAN_STEP_RPMS",
+    "MODE_TO_KERNEL",
+    "PowerFanController",
+    "PowerFanStatus",
+    "PowerLimitAttr",
+    "rpm_to_step",
+    "step_to_rpm",
+]
 
 # Friendly mode aliases -> kernel platform-profile-1 names
 MODE_TO_KERNEL = {
@@ -45,23 +65,12 @@ KERNEL_TO_FRIENDLY = {
 BATTERY_ALLOWED_MODES = ("quiet", "balanced")
 AC_REQUIRED_MODES = ("performance", "extreme", "custom")
 
-# Exact 10 hardware speed steps (RPM) extracted from Legion Space SEThermalModePlugin.log.logdat
-LEGION_FAN_STEP_RPMS = [1800, 2000, 2100, 2300, 2500, 3000, 3500, 4000, 4900, 5400]
 
-
-def rpm_to_step(rpm: int) -> int:
-    """Map target RPM to 1-based Legion EC hardware step (1..10)."""
-    best_idx = min(
-        range(len(LEGION_FAN_STEP_RPMS)),
-        key=lambda i: (abs(LEGION_FAN_STEP_RPMS[i] - rpm), i),
-    )
-    return best_idx + 1
-
-
-def step_to_rpm(step: int) -> int:
-    """Map 1-based Legion EC hardware step (1..10) to nominal RPM."""
-    idx = max(0, min(len(LEGION_FAN_STEP_RPMS) - 1, int(step) - 1))
-    return LEGION_FAN_STEP_RPMS[idx]
+def _require_ac(action: str) -> None:
+    if not is_ac_online():
+        raise HardwarePolicyError(
+            f"{action} is disabled on battery power (AC adapter required)."
+        )
 
 
 @dataclass
@@ -74,6 +83,18 @@ class PowerLimitAttr:
     max_w: int | None
     step_w: int | None
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PowerLimitAttr":
+        return cls(
+            name=str(data["name"]),
+            display_name=str(data.get("display_name", data["name"])),
+            current_w=data.get("current_w"),
+            default_w=data.get("default_w"),
+            min_w=data.get("min_w"),
+            max_w=data.get("max_w"),
+            step_w=data.get("step_w"),
+        )
+
 
 @dataclass
 class FanChannelStatus:
@@ -83,6 +104,17 @@ class FanChannelStatus:
     target_rpm: int | None
     min_rpm: int | None
     max_rpm: int | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FanChannelStatus":
+        return cls(
+            index=int(data["index"]),
+            label=str(data["label"]),
+            rpm=data.get("rpm"),
+            target_rpm=data.get("target_rpm"),
+            min_rpm=data.get("min_rpm"),
+            max_rpm=data.get("max_rpm"),
+        )
 
 
 @dataclass
@@ -99,6 +131,26 @@ class PowerFanStatus:
     cpu_cross_load_w: int | None
     ext_module_loaded: bool
     ac_online: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PowerFanStatus":
+        return cls(
+            thermal_mode=data.get("thermal_mode"),
+            thermal_mode_raw=data.get("thermal_mode_raw"),
+            available_modes=list(data.get("available_modes", [])),
+            cpu_temp_c=data.get("cpu_temp_c"),
+            fans=[FanChannelStatus.from_dict(f) for f in data.get("fans", [])],
+            fan_full_speed=data.get("fan_full_speed"),
+            cpu_limits={
+                k: PowerLimitAttr.from_dict(v)
+                for k, v in (data.get("cpu_limits") or {}).items()
+            },
+            cpu_temp_limit_c=data.get("cpu_temp_limit_c"),
+            apu_sppt_limit_w=data.get("apu_sppt_limit_w"),
+            cpu_cross_load_w=data.get("cpu_cross_load_w"),
+            ext_module_loaded=bool(data.get("ext_module_loaded", False)),
+            ac_online=bool(data.get("ac_online", True)),
+        )
 
 
 class PowerFanController:
@@ -125,15 +177,18 @@ class PowerFanController:
         legacy = d / "platform_profile_choices"
         return legacy if legacy.exists() else None
 
-    def get_thermal_mode(self) -> tuple[str | None, str | None, list[str]]:
+    def _get_thermal_mode_with_ac(self, ac_online: bool) -> tuple[str | None, str | None, list[str]]:
         raw = read_text(self._profile_file())
         choices_txt = read_text(self._choices_file()) or ""
         raw_choices = choices_txt.split()
         friendly_choices = [KERNEL_TO_FRIENDLY.get(c, c) for c in raw_choices]
-        if not is_ac_online():
+        if not ac_online:
             friendly_choices = [m for m in friendly_choices if m in BATTERY_ALLOWED_MODES]
         friendly = KERNEL_TO_FRIENDLY.get(raw, raw) if raw else None
         return friendly, raw, friendly_choices
+
+    def get_thermal_mode(self) -> tuple[str | None, str | None, list[str]]:
+        return self._get_thermal_mode_with_ac(is_ac_online())
 
     @staticmethod
     def _sync_secondary_profiles(kernel_mode: str) -> None:
@@ -150,8 +205,9 @@ class PowerFanController:
         for d in find_secondary_platform_profiles():
             choices = (read_text(d / "choices") or "").split()
             if not choices or mapped in choices:
+                target_file = d / "profile" if (d / "profile").exists() else d / "platform_profile"
                 try:
-                    write_text(d / "profile", mapped)
+                    write_text(target_file, mapped)
                 except Exception:
                     pass
 
@@ -163,8 +219,9 @@ class PowerFanController:
             )
         target = MODE_TO_KERNEL[key]
         friendly_target = KERNEL_TO_FRIENDLY.get(target, target)
-        if not is_ac_online() and friendly_target in AC_REQUIRED_MODES:
-            raise HardwareUnsupportedError(
+        ac_online = is_ac_online()
+        if not ac_online and friendly_target in AC_REQUIRED_MODES:
+            raise HardwarePolicyError(
                 f"Thermal mode '{friendly_target}' is disabled on battery power. "
                 "Only 'quiet' and 'balanced' are available without AC power."
             )
@@ -178,11 +235,11 @@ class PowerFanController:
 
         if target != "custom":
             ext = find_ext_module()
-            cur_mode, _, _ = self.get_thermal_mode()
+            cur_mode, _, _ = self._get_thermal_mode_with_ac(ac_online)
             fs_path = ext / "fan_full_speed" if ext else None
             if fs_path and fs_path.exists():
                 if read_int(fs_path) == 1 or cur_mode == "custom":
-                    if is_ac_online() and cur_mode != "custom" and "custom" in choices:
+                    if ac_online and cur_mode != "custom" and "custom" in choices:
                         write_text(self._profile_file(), "custom")
                     try:
                         write_text(fs_path, "0")
@@ -211,15 +268,20 @@ class PowerFanController:
                 return round(v / 1000.0, 1)
         return None
 
-    def get_fans(self) -> list[FanChannelStatus]:
+    def get_fans(
+        self,
+        *,
+        _ext: Path | None = None,
+        _cur_mode: str | None = None,
+    ) -> list[FanChannelStatus]:
         hw = find_hwmon("lenovo_wmi_other")
         if not hw:
             return []
 
         ext_target_rpm: int | None = None
-        ext = find_ext_module()
+        ext = _ext if _ext is not None else find_ext_module()
         if ext and (ext / "fan_table").exists():
-            cur_mode, _, _ = self.get_thermal_mode()
+            cur_mode = _cur_mode if _cur_mode is not None else self.get_thermal_mode()[0]
             txt = read_text(ext / "fan_table")
             if txt and cur_mode == "custom":
                 try:
@@ -258,10 +320,7 @@ class PowerFanController:
             self.set_fans_auto()
             return
 
-        if not is_ac_online():
-            raise HardwareUnsupportedError(
-                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
-            )
+        _require_ac("Manual fan speed control")
 
         hw = find_hwmon("lenovo_wmi_other")
         ext = find_ext_module()
@@ -296,10 +355,7 @@ class PowerFanController:
                 write_text(hw / f"fan{fan_index}_target", str(rpm))
 
     def set_fan_table_steps(self, steps: list[int], ensure_custom: bool = True) -> list[int]:
-        if not is_ac_online():
-            raise HardwareUnsupportedError(
-                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
-            )
+        _require_ac("Custom fan table")
         ext = find_ext_module()
         if not ext or not (ext / "fan_table").exists():
             raise HardwareUnsupportedError(
@@ -318,9 +374,9 @@ class PowerFanController:
     def set_fans_auto(self) -> None:
         hw = find_hwmon("lenovo_wmi_other")
         ext = find_ext_module()
-        cur_mode, raw_mode, _ = self.get_thermal_mode()
-        raw_choices = (read_text(self._choices_file()) or "").split()
         ac_on = is_ac_online()
+        cur_mode, raw_mode, _ = self._get_thermal_mode_with_ac(ac_on)
+        raw_choices = (read_text(self._choices_file()) or "").split()
         if ext:
             if ac_on and cur_mode != "custom" and "custom" in raw_choices:
                 write_text(self._profile_file(), "custom")
@@ -348,26 +404,24 @@ class PowerFanController:
                     except Exception:
                         pass
 
-    def get_fan_full_speed(self) -> bool | None:
-        ext = find_ext_module()
+    def get_fan_full_speed(self, *, _ext: Path | None = None) -> bool | None:
+        ext = _ext if _ext is not None else find_ext_module()
         if not ext:
             return None
         v = read_int(ext / "fan_full_speed")
         return None if v is None else bool(v)
 
     def set_fan_full_speed(self, enabled: bool) -> None:
-        if enabled and not is_ac_online():
-            raise HardwareUnsupportedError(
-                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
-            )
+        if enabled:
+            _require_ac("Fan Full Speed")
         ext = find_ext_module()
         if not ext:
             raise HardwareUnsupportedError(
                 "legion_wmi_ext kernel module not loaded. Run scripts/install-system.sh to unlock Fan Full Speed."
             )
-        cur_mode, raw_mode, _ = self.get_thermal_mode()
-        raw_choices = (read_text(self._choices_file()) or "").split()
         ac_on = is_ac_online()
+        cur_mode, raw_mode, _ = self._get_thermal_mode_with_ac(ac_on)
+        raw_choices = (read_text(self._choices_file()) or "").split()
         if enabled:
             if cur_mode != "custom" and "custom" in raw_choices:
                 write_text(self._profile_file(), "custom")
@@ -400,10 +454,7 @@ class PowerFanController:
         return out
 
     def set_cpu_power_limit(self, attr_name: str, watts: int, ensure_custom: bool = True) -> int:
-        if not is_ac_online():
-            raise HardwareUnsupportedError(
-                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
-            )
+        _require_ac("CPU power tuning")
         alias_map = {
             "pl1": "ppt_pl1_spl",
             "spl": "ppt_pl1_spl",
@@ -439,10 +490,7 @@ class PowerFanController:
         return watts
 
     def set_ext_cpu_attr(self, attr_name: str, value: int) -> None:
-        if not is_ac_online():
-            raise HardwareUnsupportedError(
-                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
-            )
+        _require_ac("Extended CPU tuning")
         ext = find_ext_module()
         if not ext:
             raise HardwareUnsupportedError(
@@ -454,115 +502,20 @@ class PowerFanController:
         write_text(ext / attr_name, str(value))
 
     def get_status(self) -> PowerFanStatus:
-        mode, raw_mode, choices = self.get_thermal_mode()
+        ac_on = is_ac_online()
+        mode, raw_mode, choices = self._get_thermal_mode_with_ac(ac_on)
         ext = find_ext_module()
         return PowerFanStatus(
             thermal_mode=mode,
             thermal_mode_raw=raw_mode,
             available_modes=choices,
             cpu_temp_c=self.get_cpu_temp_c(),
-            fans=self.get_fans(),
-            fan_full_speed=self.get_fan_full_speed(),
+            fans=self.get_fans(_ext=ext, _cur_mode=mode),
+            fan_full_speed=self.get_fan_full_speed(_ext=ext),
             cpu_limits=self.get_cpu_limits(),
             cpu_temp_limit_c=read_int(ext / "cpu_temp_limit") if ext else None,
             apu_sppt_limit_w=read_int(ext / "apu_sppt_limit") if ext else None,
             cpu_cross_load_w=read_int(ext / "cpu_cross_load") if ext else None,
             ext_module_loaded=ext is not None,
-            ac_online=is_ac_online(),
+            ac_online=ac_on,
         )
-
-
-class FanCurveEngine:
-    """Piecewise-linear temperature-to-RPM fan curve evaluator with hysteresis."""
-
-    def __init__(self, config: FanCurveConfig) -> None:
-        self.config = config
-        self._last_cpu_temp: float | None = None
-        self._last_gpu_temp: float | None = None
-        self._last_cpu_rpm: int | None = None
-        self._last_gpu_rpm: int | None = None
-        self._last_ec_step: int | None = None
-
-    @staticmethod
-    def interpolate(points: list[FanCurvePoint], temp_c: float) -> int:
-        if not points:
-            return 0
-        pts = sorted(points, key=lambda p: p.temp_c)
-        if temp_c <= pts[0].temp_c:
-            return pts[0].rpm
-        if temp_c >= pts[-1].temp_c:
-            return pts[-1].rpm
-        for i in range(len(pts) - 1):
-            p0, p1 = pts[i], pts[i + 1]
-            if p0.temp_c <= temp_c <= p1.temp_c:
-                span = max(1, p1.temp_c - p0.temp_c)
-                ratio = (temp_c - p0.temp_c) / span
-                return int(round(p0.rpm + ratio * (p1.rpm - p0.rpm)))
-        return pts[-1].rpm
-
-    def compute_targets(
-        self, cpu_temp: float | None, gpu_temp: float | None
-    ) -> tuple[int | None, int | None]:
-        hyst = max(0, self.config.hysteresis_c)
-        cpu_rpm = self._eval_channel(
-            cpu_temp, self.config.cpu_points, self._last_cpu_temp, self._last_cpu_rpm, hyst
-        )
-        if cpu_rpm is not None:
-            self._last_cpu_rpm = cpu_rpm
-            if cpu_temp is not None:
-                self._last_cpu_temp = cpu_temp
-
-        gpu_rpm = self._eval_channel(
-            gpu_temp, self.config.gpu_points, self._last_gpu_temp, self._last_gpu_rpm, hyst
-        )
-        if gpu_rpm is not None:
-            self._last_gpu_rpm = gpu_rpm
-            if gpu_temp is not None:
-                self._last_gpu_temp = gpu_temp
-
-        return cpu_rpm, gpu_rpm
-
-    def _eval_channel(
-        self,
-        temp: float | None,
-        points: list[FanCurvePoint],
-        last_temp: float | None,
-        last_rpm: int | None,
-        hyst: int,
-    ) -> int | None:
-        if temp is None or not points:
-            return None
-        desired = self.interpolate(points, temp)
-        # Snap to 100 RPM increments
-        desired = int(round(desired / 100.0) * 100)
-        if last_rpm is not None and last_temp is not None:
-            # Allow ramping UP immediately; apply hysteresis when ramping DOWN
-            if desired < last_rpm and (last_temp - temp) < hyst:
-                return last_rpm
-        return desired
-
-    def step(
-        self, pf: PowerFanController, cpu_temp: float | None, gpu_temp: float | None
-    ) -> dict[str, Any]:
-        cpu_rpm, gpu_rpm = self.compute_targets(cpu_temp, gpu_temp)
-        target_rpm = max(cpu_rpm or 0, gpu_rpm or 0)
-        ext = find_ext_module()
-        if target_rpm > 0:
-            if ext and (ext / "fan_table").exists():
-                step = rpm_to_step(target_rpm)
-                if step != self._last_ec_step:
-                    cur_mode, _, choices = pf.get_thermal_mode()
-                    if cur_mode != "custom" and "custom" in choices:
-                        pf.set_thermal_mode("custom")
-                    write_text(ext / "fan_table", str(step))
-                    self._last_ec_step = step
-            else:
-                if cpu_rpm is not None:
-                    pf.set_fan_target(1, cpu_rpm, ensure_custom=True)
-                if gpu_rpm is not None:
-                    pf.set_fan_target(2, gpu_rpm, ensure_custom=True)
-        return {
-            "cpu_target_rpm": cpu_rpm,
-            "gpu_target_rpm": gpu_rpm,
-            "ec_step": self._last_ec_step,
-        }

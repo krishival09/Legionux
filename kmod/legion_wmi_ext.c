@@ -77,10 +77,16 @@ MODULE_LICENSE("GPL");
 #define VPC_GBMD_CONSERVATION_BIT	BIT(5)
 
 static DEFINE_MUTEX(legion_wmi_lock);
+static DEFINE_MUTEX(legion_state_lock);
 static struct kobject *legion_kobj;
 static acpi_handle vpc_handle;
 static u32 raw_feature_id = CAP_FAN_FULL_SPEED;
 static u16 active_fan_steps[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+static u32 cap_sup_gsync;
+static u32 cap_sup_igpu;
+static u32 cap_sup_od;
+static u32 cap_sup_wk;
+static u32 cap_sup_tp;
 
 struct wmi_args_1u32 {
 	u32 arg0;
@@ -314,12 +320,15 @@ static struct kobj_attribute attr_fan_full_speed = __ATTR_RW(fan_full_speed);
 /* Fan Table: 10 hardware step indices (1..10) sent via LENOVO_FAN_METHOD Fan_Set_Table (6) */
 static ssize_t fan_table_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
+	u16 steps[10];
+
+	mutex_lock(&legion_state_lock);
+	memcpy(steps, active_fan_steps, sizeof(steps));
+	mutex_unlock(&legion_state_lock);
+
 	return sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u %u\n",
-			  active_fan_steps[0], active_fan_steps[1],
-			  active_fan_steps[2], active_fan_steps[3],
-			  active_fan_steps[4], active_fan_steps[5],
-			  active_fan_steps[6], active_fan_steps[7],
-			  active_fan_steps[8], active_fan_steps[9]);
+			  steps[0], steps[1], steps[2], steps[3], steps[4],
+			  steps[5], steps[6], steps[7], steps[8], steps[9]);
 }
 
 static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -396,7 +405,9 @@ static ssize_t fan_table_store(struct kobject *kobj, struct kobj_attribute *attr
 	if (ret)
 		return ret;
 
+	mutex_lock(&legion_state_lock);
 	memcpy(active_fan_steps, steps, sizeof(active_fan_steps));
+	mutex_unlock(&legion_state_lock);
 	return count;
 }
 static struct kobj_attribute attr_fan_table = __ATTR_RW(fan_table);
@@ -442,10 +453,10 @@ DEFINE_GZ_ATTR(touchpad_lock, GZ_GET_TP_STATUS, GZ_SET_TP_STATUS, 0, 1);
 /* iGPU Mode: try GameZone if supported, fall back to LENOVO_OTHER_METHOD CAP_IGPU_MODE */
 static ssize_t igpu_mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	u32 sup = 0, val = 0;
+	u32 val = 0;
 	int ret;
 
-	if (gz_get(GZ_IS_SUPPORT_IGPU, &sup) == 0 && sup) {
+	if (cap_sup_igpu) {
 		ret = gz_get(GZ_GET_IGPU_STATUS, &val);
 		if (ret == 0)
 			return sysfs_emit(buf, "%u\n", val);
@@ -459,13 +470,13 @@ static ssize_t igpu_mode_show(struct kobject *kobj, struct kobj_attribute *attr,
 static ssize_t igpu_mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 			       const char *buf, size_t count)
 {
-	u32 sup = 0, val;
+	u32 val;
 	int ret;
 
 	if (kstrtou32(buf, 0, &val) || val > 2)
 		return -EINVAL;
 
-	if (gz_get(GZ_IS_SUPPORT_IGPU, &sup) == 0 && sup) {
+	if (cap_sup_igpu) {
 		ret = gz_set(GZ_SET_IGPU_STATUS, val);
 		if (ret == 0)
 			return count;
@@ -478,10 +489,10 @@ static struct kobj_attribute attr_igpu_mode = __ATTR_RW(igpu_mode);
 /* Panel Overdrive: try GameZone first, fall back to LENOVO_OTHER_METHOD CAP_OVERDRIVE */
 static ssize_t overdrive_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	u32 sup = 0, val = 0;
+	u32 val = 0;
 	int ret;
 
-	if (gz_get(GZ_IS_SUPPORT_OD, &sup) == 0 && sup) {
+	if (cap_sup_od) {
 		ret = gz_get(GZ_GET_OD_STATUS, &val);
 		if (ret == 0)
 			return sysfs_emit(buf, "%u\n", val);
@@ -495,13 +506,13 @@ static ssize_t overdrive_show(struct kobject *kobj, struct kobj_attribute *attr,
 static ssize_t overdrive_store(struct kobject *kobj, struct kobj_attribute *attr,
 			       const char *buf, size_t count)
 {
-	u32 sup = 0, val;
+	u32 val;
 	int ret;
 
 	if (kstrtou32(buf, 0, &val) || val > 1)
 		return -EINVAL;
 
-	if (gz_get(GZ_IS_SUPPORT_OD, &sup) == 0 && sup) {
+	if (cap_sup_od) {
 		ret = gz_set(GZ_SET_OD_STATUS, val);
 		if (ret == 0)
 			return count;
@@ -545,7 +556,12 @@ static struct kobj_attribute attr_rapid_charge = __ATTR_RW(rapid_charge);
 /* Generic WMI Feature ID probe/writer for LENOVO_OTHER_METHOD */
 static ssize_t feature_id_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "0x%08x\n", raw_feature_id);
+	u32 id;
+
+	mutex_lock(&legion_state_lock);
+	id = raw_feature_id;
+	mutex_unlock(&legion_state_lock);
+	return sysfs_emit(buf, "0x%08x\n", id);
 }
 
 static ssize_t feature_id_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -555,16 +571,23 @@ static ssize_t feature_id_store(struct kobject *kobj, struct kobj_attribute *att
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
+	mutex_lock(&legion_state_lock);
 	raw_feature_id = val;
+	mutex_unlock(&legion_state_lock);
 	return count;
 }
 static struct kobj_attribute attr_feature_id = __ATTR_RW(feature_id);
 
 static ssize_t feature_value_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	u32 val = 0;
-	int ret = other_get_feature(raw_feature_id, &val);
+	u32 id, val = 0;
+	int ret;
 
+	mutex_lock(&legion_state_lock);
+	id = raw_feature_id;
+	mutex_unlock(&legion_state_lock);
+
+	ret = other_get_feature(id, &val);
 	if (ret)
 		return ret;
 	return sysfs_emit(buf, "%u\n", val);
@@ -573,27 +596,33 @@ static ssize_t feature_value_show(struct kobject *kobj, struct kobj_attribute *a
 static ssize_t feature_value_store(struct kobject *kobj, struct kobj_attribute *attr,
 				   const char *buf, size_t count)
 {
-	u32 val;
+	u32 id, val;
 	int ret;
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
-	ret = other_set_feature(raw_feature_id, val);
+
+	mutex_lock(&legion_state_lock);
+	id = raw_feature_id;
+	mutex_unlock(&legion_state_lock);
+
+	ret = other_set_feature(id, val);
 	return ret ? ret : count;
 }
 static struct kobj_attribute attr_feature_value = __ATTR_RW(feature_value);
 
+static void probe_gz_caps(void)
+{
+	gz_get(GZ_IS_SUPPORT_GSYNC, &cap_sup_gsync);
+	gz_get(GZ_IS_SUPPORT_IGPU, &cap_sup_igpu);
+	gz_get(GZ_IS_SUPPORT_OD, &cap_sup_od);
+	gz_get(GZ_IS_SUPPORT_WINKEY, &cap_sup_wk);
+	gz_get(GZ_IS_SUPPORT_TP, &cap_sup_tp);
+}
+
 /* Capabilities summary */
 static ssize_t capabilities_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	u32 sup_gsync = 0, sup_igpu = 0, sup_od = 0, sup_wk = 0, sup_tp = 0;
-
-	gz_get(GZ_IS_SUPPORT_GSYNC, &sup_gsync);
-	gz_get(GZ_IS_SUPPORT_IGPU, &sup_igpu);
-	gz_get(GZ_IS_SUPPORT_OD, &sup_od);
-	gz_get(GZ_IS_SUPPORT_WINKEY, &sup_wk);
-	gz_get(GZ_IS_SUPPORT_TP, &sup_tp);
-
 	return sysfs_emit(buf,
 		"gamezone_guid=%d\n"
 		"other_guid=%d\n"
@@ -608,7 +637,7 @@ static ssize_t capabilities_show(struct kobject *kobj, struct kobj_attribute *at
 		wmi_has_guid(LEGION_OTHER_GUID) ? 1 : 0,
 		wmi_has_guid(LEGION_FAN_METHOD_GUID) ? 1 : 0,
 		vpc_handle ? 1 : 0,
-		sup_gsync, sup_igpu, sup_od, sup_wk, sup_tp);
+		cap_sup_gsync, cap_sup_igpu, cap_sup_od, cap_sup_wk, cap_sup_tp);
 }
 static struct kobj_attribute attr_capabilities = __ATTR_RO(capabilities);
 
@@ -644,6 +673,7 @@ static int __init legion_wmi_ext_init(void)
 	int ret;
 
 	acpi_get_devices("VPC2004", find_vpc_cb, NULL, NULL);
+	probe_gz_caps();
 
 	legion_kobj = kobject_create_and_add("legion_wmi_ext", kernel_kobj);
 	if (!legion_kobj)

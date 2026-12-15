@@ -2,22 +2,33 @@
 
 Built from reverse-engineering **Lenovo Legion Space (`v2.1.11.33`)**, **Lenovo Legion Toolkit**, and **Ubuntu Linux Kernel 7.0**'s `lenovo_wmi_*` drivers specifically for Lenovo Legion laptops (including systems with corrupted/missing DMI serial numbers where `product_name` reports `INVALID`).
 
+## Architecture Overview
+
+- **Kernel Bridge (`kmod/legion_wmi_ext.c`)**: Out-of-tree GPL module exposing `/sys/kernel/legion_wmi_ext/` for `LENOVO_GAMEZONE_DATA`, `LENOVO_OTHER_METHOD`, `LENOVO_FAN_METHOD`, and `VPC2004` ACPI controls with cached GameZone capability probes and state mutex locking.
+- **Core Hardware Backends (`legionctl/core/`)**:
+  - `sysfs.py` + `legionctl/errors.py`: Self-healing sysfs path discovery cache and typed `HardwarePermissionError` / `HardwarePolicyError` / `HardwareUnsupportedError` hierarchy.
+  - `power_fan.py` + `fan_curve.py`: Thermal presets (with battery power policy enforcement), 10-step EC fan table control, CPU PL1/PL2/PL3 & WMI limits, and `FanCurveEngine` with anchor-based cooling hysteresis.
+  - `gpu.py`: Process-wide NVML handle reuse (`get_temp_c()`, power limits, Wayland-native VF OC) + WMI MUX/cTGP.
+  - `display.py`: Cached GNOME Mutter `DisplayConfig` D-Bus proxy (BT2100 HDR, refresh rate, VRR) + WMI Panel Overdrive.
+  - `system_ctrl.py` + `telemetry.py`: Battery conservation/normal/rapid modes, VPC2004/WMI toggles, and unified `SystemSnapshot`.
+- **Daemon, Client & Frontends**: `legionctl/daemon.py` (`legionctld`), `legionctl/client.py` (`LegionClient`), `legionctl/cli.py` + `legionctl/cli_render.py`, and `legionctl/tui.py` (`LegionTUI`).
+
 ## Reverse-Engineered Hardware Map
 
 | Control | Hardware Protocol | Interface on Ubuntu |
 |---|---|---|
-| Thermal Modes (`quiet`, `balanced`, `performance`, `extreme`, `custom`) | `LENOVO_GAMEZONE_DATA` (`887B54E3-DDDC-4B2C-8B88-68A26A8835D0`) | `/sys/class/platform-profile/platform-profile-1/profile` (`low-power`, `balanced`, `performance`, `max-power`, `custom`) |
-| CPU/GPU Fan Speed & Manual Target (`1800..5400 RPM`) | `LENOVO_OTHER_METHOD` (`DC2A8805-3A8C-41BA-A6F7-092E0089CD3B`) | `hwmon` (`lenovo_wmi_other`): `fan{1,2}_input`, `fan{1,2}_target` (`0` = auto) |
-| Custom Fan Curves | Software `FanCurveEngine` in `legionctld` | Piecewise-linear CPU (`k10temp`) & GPU (NVML) curves with hysteresis |
-| Fan Full Speed (Max Cooling) | `LENOVO_OTHER_METHOD` Method `17/18`, CapID `0x04020000` | `/sys/kernel/legion_wmi_ext/fan_full_speed` |
-| CPU Power Limits (PL1 / PL2 / PL3) | `LENOVO_OTHER_METHOD` | `/sys/class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl{1,2,3}_*` |
+| Thermal Modes (`quiet`, `balanced`, `performance`, `extreme`, `custom`) | `LENOVO_GAMEZONE_DATA` (`887B54E3-DDDC-4B2C-8B88-68A26A8835D0`) | `/sys/class/platform-profile/platform-profile-1/profile` (`low-power`, `balanced`, `performance`, `max-power`, `custom`; `performance`/`extreme`/`custom` AC-only) |
+| CPU/GPU Fan Speed & Manual Target (`1800..5400 RPM`) | `LENOVO_FAN_METHOD` (`92549549-4BDE-4F06-AC04-CE8BF898DBAA`, Method `6`) & `lenovo_wmi_other` | `/sys/kernel/legion_wmi_ext/fan_table` (steps `1..10`) + `hwmon` `fan{1,2}_input` |
+| Custom Fan Curves | Software `FanCurveEngine` in `legionctld` | Piecewise-linear CPU (`k10temp`) & GPU (NVML `get_temp_c()`) curves with anchor hysteresis |
+| Fan Full Speed (Max Cooling) | `LENOVO_OTHER_METHOD` CapID `0x04020000` + `LENOVO_FAN_METHOD` Method `2` | `/sys/kernel/legion_wmi_ext/fan_full_speed` |
+| CPU Power & WMI Limits (PL1 / PL2 / PL3 / sPPT / Cross-Load) | `LENOVO_OTHER_METHOD` | `ppt_pl{1,2,3}_*` + `/sys/kernel/legion_wmi_ext/{cpu_temp_limit,apu_sppt_limit,cpu_cross_load}` |
 | GPU Power Limit & Wayland-native OC | NVIDIA NVML (`libnvidia-ml.so.1`) | `nvmlDeviceSetPowerManagementLimit` (`5..115W`), `nvmlDeviceSetGpcClkVfOffset` (`0..+200 MHz`), `nvmlDeviceSetMemClkVfOffset` (`0..+400 MHz`) |
 | GPU MUX / Working Mode (`hybrid`, `dgpu`, `igpu`, `auto`) | `LENOVO_GAMEZONE_DATA` Methods `40-42` (GSync) & `63-65` (iGPU) | `/sys/kernel/legion_wmi_ext/{gsync_status,igpu_mode}` |
 | GPU WMI cTGP / Dynamic Boost / Temp Limit | `LENOVO_OTHER_METHOD` CapIDs `0x0202FF00`, `0x0201FF00`, `0x0203FF00` | `/sys/kernel/legion_wmi_ext/{gpu_ctgp,gpu_power_boost,gpu_temp_limit}` |
 | Display HDR (BT2100), Refresh Rate & VRR | GNOME Mutter D-Bus (`org.gnome.Mutter.DisplayConfig`) | `ApplyMonitorsConfig` (`color-mode: 2` HDR / `0` SDR, `165 Hz` / `60 Hz`, `+vrr`) — **no root required** |
 | Panel Overdrive (OD) | `LENOVO_GAMEZONE_DATA` Methods `49-51` / CapID `0x001A0000` | `/sys/kernel/legion_wmi_ext/overdrive` |
 | Battery Modes (`conservation`, `normal`, `rapid`) | `ideapad_acpi` (`VPC2004:00`) + ACPI `GBMD` / `SBMC` (`0x07`/`0x08`) | `conservation_mode` + `/sys/kernel/legion_wmi_ext/rapid_charge` |
-| System Toggles | `VPC2004:00` + `platform::kbd_backlight` + GameZone `20-25` | `usb_charging`, `fn_lock`, `camera_power`, `kbd_backlight`, `win_key_lock`, `touchpad_lock` |
+| System Toggles | `VPC2004:00` + `platform::kbd_backlight` + GameZone `20-25` + CapID `0x00030000` | `usb_charging`, `fn_lock`, `camera_power`, `kbd_backlight`, `win_key_lock`, `touchpad_lock`, `flip_to_start` |
 
 ## Quick Start
 
@@ -49,15 +60,18 @@ legionctl tui
 legionctl mode extreme
 legionctl mode custom
 legionctl fan set 3600
+legionctl fan table 1 2 3 4 5 6 7 8 9 10
 legionctl fan fullspeed on
+legionctl fan curve set --cpu "45:1800,65:3000,85:4800" --hysteresis 4
 legionctl fan curve enable
-legionctl cpu pl --pl1 65 --pl2 85 --pl3 105
+legionctl cpu pl --pl1 65 --pl2 85 --pl3 105 --apu-sppt 85 --cross-load 100
 legionctl gpu power 115
 legionctl gpu oc --core 150 --mem 200
 legionctl gpu mode dgpu
 legionctl display hdr on
 legionctl display overdrive on
 legionctl battery rapid
+legionctl system flip-to-start on
 ```
 
 ## GUI Integration (Built for Your Future GUI)

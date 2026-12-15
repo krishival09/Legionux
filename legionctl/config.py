@@ -23,6 +23,16 @@ class FanCurvePoint:
     temp_c: int
     rpm: int
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FanCurvePoint":
+        temp_c = int(data["temp_c"])
+        rpm = int(data["rpm"])
+        if not (0 <= temp_c <= 115):
+            raise ValueError(f"Curve point temp_c={temp_c} out of valid range [0..115]")
+        if not (0 <= rpm <= 6500):
+            raise ValueError(f"Curve point rpm={rpm} out of valid range [0..6500]")
+        return cls(temp_c=temp_c, rpm=rpm)
+
 
 @dataclass
 class FanCurveConfig:
@@ -49,6 +59,38 @@ class FanCurveConfig:
             FanCurvePoint(85, 5400),
         ]
     )
+
+    def apply_patch(
+        self,
+        *,
+        enabled: bool | None = None,
+        hysteresis_c: int | None = None,
+        poll_interval_s: float | None = None,
+        cpu_points: list[dict[str, int]] | None = None,
+        gpu_points: list[dict[str, int]] | None = None,
+    ) -> None:
+        if enabled is not None:
+            self.enabled = bool(enabled)
+        if hysteresis_c is not None:
+            h = int(hysteresis_c)
+            if h < 0 or h > 20:
+                raise ValueError(f"hysteresis_c={h} out of valid range [0..20]")
+            self.hysteresis_c = h
+        if poll_interval_s is not None:
+            p = float(poll_interval_s)
+            if p < 0.5 or p > 60.0:
+                raise ValueError(f"poll_interval_s={p} out of valid range [0.5..60.0]")
+            self.poll_interval_s = p
+        if cpu_points is not None:
+            self.cpu_points = sorted(
+                [FanCurvePoint.from_dict(p) for p in cpu_points],
+                key=lambda x: x.temp_c,
+            )
+        if gpu_points is not None:
+            self.gpu_points = sorted(
+                [FanCurvePoint.from_dict(p) for p in gpu_points],
+                key=lambda x: x.temp_c,
+            )
 
 
 @dataclass

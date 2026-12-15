@@ -35,12 +35,12 @@ class LegionTUI:
         self.status_msg = "Use 1-5/Tab to switch tabs, Up/Down to select, Left/Right/Enter to change, q to quit."
         self.status_is_err = False
         self.snap: SystemSnapshot = self.client.get_snapshot()
-        self.daemon_up = self.client.daemon_available()
+        self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
         self._last_refresh = time.monotonic()
 
     def _refresh(self) -> None:
         self.snap = self.client.get_snapshot()
-        self.daemon_up = self.client.daemon_available()
+        self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
         self._last_refresh = time.monotonic()
 
     def _set_msg(self, msg: str, err: bool = False) -> None:

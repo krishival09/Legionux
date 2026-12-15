@@ -9,27 +9,26 @@ import signal
 import socket
 import stat
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from legionctl.config import (
     DEFAULT_SOCKET_PATH,
-    FanCurvePoint,
     LegionConfig,
     load_config,
     save_config,
 )
 from legionctl.core.display import DisplayController
+from legionctl.core.fan_curve import FanCurveEngine
 from legionctl.core.gpu import GpuController
 from legionctl.core.power_fan import (
     BATTERY_ALLOWED_MODES,
-    FanCurveEngine,
     PowerFanController,
 )
-from legionctl.core.sysfs import HardwareUnsupportedError, is_ac_online
+from legionctl.core.sysfs import is_ac_online
 from legionctl.core.system_ctrl import SystemController
 from legionctl.core.telemetry import collect_snapshot
+from legionctl.errors import HardwarePolicyError
 
 
 class LegionDaemon:
@@ -55,21 +54,34 @@ class LegionDaemon:
 
     def apply_boot_settings(self) -> None:
         with self._lock:
+            ac_now = is_ac_online()
+            if not ac_now:
+                try:
+                    cur_mode, _, _ = self.pf.get_thermal_mode()
+                    if cur_mode not in BATTERY_ALLOWED_MODES:
+                        self.pf.set_thermal_mode("balanced")
+                except Exception as exc:
+                    print(f"[legionctld] boot battery fallback warning: {exc}", flush=True)
+
             if self.cfg.apply_on_boot and self.cfg.boot_thermal_mode:
                 try:
                     self.pf.set_thermal_mode(self.cfg.boot_thermal_mode)
                 except Exception as exc:
                     print(f"[legionctld] boot thermal mode warning: {exc}", flush=True)
+
             if self.cfg.gpu_oc.enabled:
-                try:
-                    if self.cfg.gpu_oc.power_limit_w is not None:
-                        self.gpu.set_power_limit(self.cfg.gpu_oc.power_limit_w)
-                    self.gpu.set_overclock(
-                        self.cfg.gpu_oc.core_offset_mhz,
-                        self.cfg.gpu_oc.mem_offset_mhz,
-                    )
-                except Exception as exc:
-                    print(f"[legionctld] boot GPU OC warning: {exc}", flush=True)
+                if not ac_now:
+                    print("[legionctld] skipping GPU OC boot settings on battery power.", flush=True)
+                else:
+                    try:
+                        if self.cfg.gpu_oc.power_limit_w is not None:
+                            self.gpu.set_power_limit(self.cfg.gpu_oc.power_limit_w)
+                        self.gpu.set_overclock(
+                            self.cfg.gpu_oc.core_offset_mhz,
+                            self.cfg.gpu_oc.mem_offset_mhz,
+                        )
+                    except Exception as exc:
+                        print(f"[legionctld] boot GPU OC warning: {exc}", flush=True)
 
     def _fan_curve_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -85,7 +97,8 @@ class LegionDaemon:
                             self.pf.set_fan_full_speed(False)
                         except Exception as exc:
                             print(f"[legionctld] AC plug-in clear fullspeed warning: {exc}", flush=True)
-                elif self._last_ac_online is True and not ac_now:
+                elif self._last_ac_online in (True, None) and not ac_now:
+                    self._user_full_speed = False
                     try:
                         cur_mode, _, _ = self.pf.get_thermal_mode()
                         if cur_mode not in BATTERY_ALLOWED_MODES:
@@ -98,7 +111,7 @@ class LegionDaemon:
                 if enabled and ac_now:
                     try:
                         cpu_t = self.pf.get_cpu_temp_c()
-                        gpu_t = self.gpu.get_status().temp_c
+                        gpu_t = self.gpu.get_temp_c()
                         self._last_curve_targets = self.curve_engine.step(
                             self.pf, cpu_t, float(gpu_t) if gpu_t is not None else None
                         )
@@ -116,6 +129,7 @@ class LegionDaemon:
                     "running": True,
                     "fan_curve_enabled": self.cfg.fan_curve.enabled,
                     "last_curve_targets": self._last_curve_targets,
+                    "overdrive": self.disp.get_overdrive(),
                 }
                 return snap
             if method == "set_thermal_mode":
@@ -134,6 +148,17 @@ class LegionDaemon:
                 self.pf.set_fan_target(fan_idx, rpm, ensure_custom=True)
                 self._user_full_speed = False
                 return {"fan_index": fan_idx, "rpm": rpm}
+            if method == "set_fan_table":
+                if self.cfg.fan_curve.enabled:
+                    self.cfg.fan_curve.enabled = False
+                    save_config(self.cfg)
+                self._user_full_speed = False
+                if params.get("auto"):
+                    self.pf.set_fans_auto()
+                    return {"auto": True}
+                steps = [int(s) for s in params["steps"]]
+                applied = self.pf.set_fan_table_steps(steps, ensure_custom=True)
+                return {"steps": applied}
             if method == "set_fans_auto":
                 self.cfg.fan_curve.enabled = False
                 save_config(self.cfg)
@@ -150,28 +175,20 @@ class LegionDaemon:
                 return {"fan_full_speed": en}
             if method == "set_fan_curve":
                 if params.get("enabled") is True and not is_ac_online():
-                    raise HardwareUnsupportedError(
+                    raise HardwarePolicyError(
                         "Custom fan curve requires AC power (Custom mode is disabled on battery)."
                     )
-                if "enabled" in params:
-                    self.cfg.fan_curve.enabled = bool(params["enabled"])
-                if "hysteresis_c" in params:
-                    self.cfg.fan_curve.hysteresis_c = int(params["hysteresis_c"])
-                if "poll_interval_s" in params:
-                    self.cfg.fan_curve.poll_interval_s = float(params["poll_interval_s"])
-                if "cpu_points" in params:
-                    self.cfg.fan_curve.cpu_points = sorted(
-                        [FanCurvePoint(int(p["temp_c"]), int(p["rpm"])) for p in params["cpu_points"]],
-                        key=lambda x: x.temp_c,
-                    )
-                if "gpu_points" in params:
-                    self.cfg.fan_curve.gpu_points = sorted(
-                        [FanCurvePoint(int(p["temp_c"]), int(p["rpm"])) for p in params["gpu_points"]],
-                        key=lambda x: x.temp_c,
-                    )
-                self.curve_engine = FanCurveEngine(self.cfg.fan_curve)
+                self.cfg.fan_curve.apply_patch(
+                    enabled=params.get("enabled"),
+                    hysteresis_c=params.get("hysteresis_c"),
+                    poll_interval_s=params.get("poll_interval_s"),
+                    cpu_points=params.get("cpu_points"),
+                    gpu_points=params.get("gpu_points"),
+                )
+                self.curve_engine.reset()
                 save_config(self.cfg)
                 if not self.cfg.fan_curve.enabled:
+                    self._last_curve_targets = {}
                     try:
                         self.pf.set_fans_auto()
                     except Exception:

@@ -39,20 +39,47 @@ class DisplayStatus:
     scale: float
     is_builtin: bool
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DisplayStatus":
+        return cls(
+            connector=str(data["connector"]),
+            display_name=str(data.get("display_name", data["connector"])),
+            vendor=str(data.get("vendor", "")),
+            product=str(data.get("product", "")),
+            width=int(data.get("width", 0)),
+            height=int(data.get("height", 0)),
+            refresh_hz=float(data.get("refresh_hz", 60.0)),
+            current_mode_id=str(data.get("current_mode_id", "")),
+            available_refresh_rates=[float(r) for r in data.get("available_refresh_rates", [])],
+            vrr_supported=bool(data.get("vrr_supported", False)),
+            vrr_enabled=bool(data.get("vrr_enabled", False)),
+            hdr_supported=bool(data.get("hdr_supported", False)),
+            hdr_enabled=bool(data.get("hdr_enabled", False)),
+            color_mode=int(data.get("color_mode", 0)),
+            overdrive=data.get("overdrive"),
+            scale=float(data.get("scale", 1.0)),
+            is_builtin=bool(data.get("is_builtin", False)),
+        )
+
 
 class DisplayController:
-    def _proxy(self):
-        from gi.repository import Gio  # type: ignore
+    def __init__(self) -> None:
+        self._dbus_proxy: Any = None
 
-        return Gio.DBusProxy.new_for_bus_sync(
-            Gio.BusType.SESSION,
-            Gio.DBusProxyFlags.NONE,
-            None,
-            MUTTER_BUS,
-            MUTTER_PATH,
-            MUTTER_BUS,
-            None,
-        )
+    def _proxy(self):
+        if self._dbus_proxy is None:
+            from gi.repository import Gio  # type: ignore
+
+            self._dbus_proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                MUTTER_BUS,
+                MUTTER_PATH,
+                MUTTER_BUS,
+                None,
+            )
+        return self._dbus_proxy
 
     def _get_raw_state(self):
         proxy = self._proxy()

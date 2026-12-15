@@ -8,13 +8,16 @@ from typing import Callable
 
 import click
 from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
 
 from legionctl import __version__
+from legionctl.cli_render import fmt_bool, render_status
 from legionctl.client import LegionClient
 from legionctl.config import DEFAULT_SOCKET_PATH
-from legionctl.core.sysfs import HardwarePermissionError, HardwareUnsupportedError
+from legionctl.errors import (
+    HardwarePermissionError,
+    HardwarePolicyError,
+    HardwareUnsupportedError,
+)
 
 console = Console()
 
@@ -28,6 +31,24 @@ def _parse_bool(val: str) -> bool:
     raise click.BadParameter(f"Expected on/off, got '{val}'")
 
 
+def _parse_curve_points(spec: str) -> list[dict[str, int]]:
+    points: list[dict[str, int]] = []
+    for raw_pair in spec.split(","):
+        item = raw_pair.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise click.BadParameter(f"Expected TEMP:RPM pair, got '{item}'")
+        temp_s, rpm_s = item.split(":", 1)
+        try:
+            points.append({"temp_c": int(temp_s.strip()), "rpm": int(rpm_s.strip())})
+        except ValueError as exc:
+            raise click.BadParameter(f"Invalid TEMP:RPM integers in '{item}'") from exc
+    if not points:
+        raise click.BadParameter("Curve specification cannot be empty")
+    return points
+
+
 def _run_action(fn: Callable[[], None]) -> None:
     try:
         fn()
@@ -35,18 +56,15 @@ def _run_action(fn: Callable[[], None]) -> None:
         console.print(f"[bold red]Permission Error:[/] {exc}")
         console.print("[dim]Tip: Install the background service once with scripts/install-system.sh so sudo isn't needed.[/]")
         sys.exit(2)
+    except HardwarePolicyError as exc:
+        console.print(f"[bold yellow]Power Policy (Battery):[/] {exc}")
+        sys.exit(3)
     except HardwareUnsupportedError as exc:
         console.print(f"[bold yellow]Unsupported / Module Not Loaded:[/] {exc}")
         sys.exit(3)
     except Exception as exc:
         console.print(f"[bold red]Error:[/] {exc}")
         sys.exit(1)
-
-
-def _fmt_bool(val: bool | None) -> str:
-    if val is None:
-        return "[dim]n/a[/]"
-    return "[bold green]ON[/]" if val else "[dim]OFF[/]"
 
 
 @click.group(invoke_without_command=True)
@@ -64,107 +82,14 @@ def status(as_json: bool) -> None:
     """Show live hardware telemetry and current settings."""
     client = LegionClient()
     snap = client.get_snapshot()
+    daemon_ok = snap.daemon_running or client.daemon_available()
     if as_json:
         data = snap.to_dict()
-        data["daemon_connected"] = client.daemon_available()
+        data["daemon_connected"] = daemon_ok
         click.echo(json.dumps(data, indent=2))
         return
 
-    pf = snap.power_fan
-    gpu = snap.gpu
-    sys_st = snap.system
-
-    hdr_line = (
-        f"[bold cyan]BIOS:[/] {snap.bios_version or 'unknown'}  |  "
-        f"[bold cyan]Kernel:[/] {snap.kernel_release}  |  "
-        f"[bold cyan]Daemon:[/] {'[green]connected[/]' if client.daemon_available() else '[yellow]direct mode[/]'}  |  "
-        f"[bold cyan]Ext Kmod:[/] {'[green]loaded[/]' if pf.ext_module_loaded else '[yellow]not loaded[/]'}"
-    )
-    console.print(Panel(hdr_line, title="[bold white]LegionCtl Hardware Status[/]", border_style="cyan"))
-
-    # Thermal & Fans table
-    t_pf = Table(title="Thermal, CPU & Fans", expand=True)
-    t_pf.add_column("Metric", style="bold")
-    t_pf.add_column("Value")
-    t_pf.add_column("Details / Range", style="dim")
-
-    t_pf.add_row(
-        "Thermal Mode",
-        f"[bold magenta]{pf.thermal_mode or 'unknown'}[/]",
-        f"Available: {', '.join(pf.available_modes)}",
-    )
-    t_pf.add_row("CPU Temp", f"{pf.cpu_temp_c:.1f} °C" if pf.cpu_temp_c is not None else "n/a", "k10temp")
-    for f in pf.fans:
-        tgt = "Auto" if not f.target_rpm else f"Target {f.target_rpm} RPM"
-        t_pf.add_row(
-            f.label,
-            f"[bold]{f.rpm} RPM[/]" if f.rpm is not None else "n/a",
-            f"{tgt} (range {f.min_rpm}..{f.max_rpm} RPM)",
-        )
-    t_pf.add_row("Fan Full Speed", _fmt_bool(pf.fan_full_speed), "WMI 0x04020000 (legion_wmi_ext)")
-    t_pf.add_row("Custom Fan Curve", _fmt_bool(snap.fan_curve.enabled), f"Hysteresis {snap.fan_curve.hysteresis_c} °C")
-    for key, attr in pf.cpu_limits.items():
-        t_pf.add_row(
-            key.upper(),
-            f"{attr.current_w} W",
-            f"default {attr.default_w}W, range {attr.min_w}..{attr.max_w}W",
-        )
-    console.print(t_pf)
-
-    # GPU table
-    t_gpu = Table(title=f"GPU ({gpu.name or 'Unavailable'})", expand=True)
-    t_gpu.add_column("Metric", style="bold")
-    t_gpu.add_column("Value")
-    t_gpu.add_column("Details / Range", style="dim")
-    t_gpu.add_row("Temp / P-State", f"{gpu.temp_c} °C / {gpu.pstate or 'n/a'}", f"Driver {gpu.driver_version or 'n/a'}")
-    t_gpu.add_row(
-        "Power Draw / Limit",
-        f"{gpu.power_draw_w} W / {gpu.power_limit_w or 'n/a'} W",
-        f"Default {gpu.power_default_w}W, range {gpu.power_min_w}..{gpu.power_max_w}W",
-    )
-    t_gpu.add_row("Clocks (Core / Mem)", f"{gpu.gpu_clock_mhz} MHz / {gpu.mem_clock_mhz} MHz", f"Util {gpu.gpu_util_pct}% | VRAM {gpu.mem_used_mb}/{gpu.mem_total_mb} MiB")
-    t_gpu.add_row(
-        "Clock Offsets (OC)",
-        f"Core +{gpu.core_offset_mhz} MHz | Mem +{gpu.mem_offset_mhz} MHz",
-        f"Safe max: +{gpu.max_core_offset_mhz} / +{gpu.max_mem_offset_mhz} MHz",
-    )
-    t_gpu.add_row("MUX / Working Mode", str(gpu.gpu_working_mode or "[dim]needs legion_wmi_ext[/]"), "GameZone GSync/iGPU")
-    if gpu.ext_module_loaded:
-        t_gpu.add_row("WMI cTGP / Boost / Temp", f"{gpu.wmi_ctgp_w}W / +{gpu.wmi_power_boost_w}W / {gpu.wmi_temp_limit_c}°C", "LENOVO_OTHER_METHOD")
-    console.print(t_gpu)
-
-    # Displays & HDR table
-    t_disp = Table(title="Display & HDR (GNOME Wayland)", expand=True)
-    t_disp.add_column("Connector", style="bold")
-    t_disp.add_column("Resolution & Hz")
-    t_disp.add_column("HDR (BT2100)")
-    t_disp.add_column("VRR")
-    t_disp.add_column("Overdrive")
-    for d in snap.displays:
-        hdr_s = "[bold green]ON[/]" if d.hdr_enabled else ("[dim]OFF[/]" if d.hdr_supported else "[red]Unsupported[/]")
-        vrr_s = "[bold green]ON[/]" if d.vrr_enabled else ("[dim]OFF[/]" if d.vrr_supported else "[dim]n/a[/]")
-        t_disp.add_row(
-            f"{d.connector} ({d.product})",
-            f"{d.width}x{d.height} @ {d.refresh_hz:g} Hz  [dim](avail: {', '.join(f'{r:g}' for r in d.available_refresh_rates)})[/]",
-            hdr_s,
-            vrr_s,
-            _fmt_bool(d.overdrive),
-        )
-    console.print(t_disp)
-
-    # Battery & System table
-    t_sys = Table(title="Battery & System Controls", expand=True)
-    t_sys.add_column("Control", style="bold")
-    t_sys.add_column("State")
-    t_sys.add_row(
-        "Battery",
-        f"{sys_st.battery_capacity_pct}% ({sys_st.battery_status}, AC={'ON' if sys_st.ac_online else 'OFF'}) — Charge Mode: [bold]{sys_st.charge_mode}[/]",
-    )
-    t_sys.add_row(
-        "Toggles",
-        f"USB Always-On: {_fmt_bool(sys_st.usb_charging)}  |  Fn-Lock: {_fmt_bool(sys_st.fn_lock)}  |  Camera: {_fmt_bool(sys_st.camera_power)}  |  KBD Backlight: {sys_st.kbd_backlight}/{sys_st.kbd_backlight_max}",
-    )
-    console.print(t_sys)
+    render_status(console, snap, daemon_ok)
 
 
 # --- Thermal Mode ---
@@ -174,7 +99,7 @@ def mode(target: str | None) -> None:
     """Get or set thermal mode (quiet | balanced | performance | extreme | custom)."""
     client = LegionClient()
     if target is None:
-        m, raw, choices = client.pf.get_thermal_mode()
+        m, raw, choices = client.get_thermal_mode()
         console.print(f"Current mode: [bold magenta]{m}[/] ({raw}) — available: {', '.join(choices)}")
         return
     _run_action(lambda: console.print(f"[green]Thermal mode set to:[/] [bold]{client.set_thermal_mode(target)}[/]"))
@@ -183,17 +108,17 @@ def mode(target: str | None) -> None:
 # --- Fan Group ---
 @main.group()
 def fan() -> None:
-    """Control fan speeds, full-speed mode, and custom fan curves."""
+    """Control fan speeds, fan table steps, full-speed mode, and custom fan curves."""
 
 
 @fan.command("status")
 def fan_status() -> None:
     client = LegionClient()
-    pf = client.pf.get_status()
+    pf = client.get_fan_status()
     for f in pf.fans:
         tgt = "Auto" if not f.target_rpm else f"{f.target_rpm} RPM"
         console.print(f"{f.label}: [bold]{f.rpm} RPM[/] (target: {tgt}, range {f.min_rpm}..{f.max_rpm})")
-    console.print(f"Full Speed: {_fmt_bool(pf.fan_full_speed)}")
+    console.print(f"Full Speed: {fmt_bool(pf.fan_full_speed)}")
 
 
 @fan.command("auto")
@@ -229,6 +154,26 @@ def fan_set(rpm: int | None, cpu_rpm: int | None, gpu_rpm: int | None) -> None:
     _run_action(_do)
 
 
+@fan.command("table")
+@click.argument("steps", nargs=-1, required=True)
+def fan_table(steps: tuple[str, ...]) -> None:
+    """Set raw 10-step EC fan table ('auto' or 10 integers in 1..10)."""
+    client = LegionClient()
+
+    def _do() -> None:
+        if len(steps) == 1 and steps[0].strip().lower() in ("auto", "reset", "0"):
+            client.set_fan_table(None, auto=True)
+            console.print("[green]Fan table reset to Auto.[/]")
+            return
+        if len(steps) != 10:
+            raise click.UsageError("Provide 'auto' or exactly 10 step integers (1..10).")
+        parsed = [int(s) for s in steps]
+        applied = client.set_fan_table(parsed, auto=False)
+        console.print(f"[green]Fan table steps set to:[/] {applied}")
+
+    _run_action(_do)
+
+
 @fan.command("fullspeed")
 @click.argument("state")
 def fan_fullspeed(state: str) -> None:
@@ -239,19 +184,39 @@ def fan_fullspeed(state: str) -> None:
 
 
 @fan.command("curve")
-@click.argument("action", type=click.Choice(["show", "enable", "disable"]))
-def fan_curve(action: str) -> None:
-    """Show, enable, or disable the daemon custom fan curve."""
+@click.argument("action", type=click.Choice(["show", "enable", "disable", "set"]))
+@click.option("--cpu", "cpu_spec", default=None, help="Comma-separated CPU points, e.g. '45:1800,65:3000,85:4800'.")
+@click.option("--gpu", "gpu_spec", default=None, help="Comma-separated GPU points, e.g. '45:1800,65:3200,80:4900'.")
+@click.option("--hysteresis", type=int, default=None, help="Down-ramp temperature hysteresis in °C.")
+def fan_curve(action: str, cpu_spec: str | None, gpu_spec: str | None, hysteresis: int | None) -> None:
+    """Show, enable, disable, or edit the daemon custom fan curve."""
     client = LegionClient()
     if action == "show":
-        snap = client.get_snapshot()
+        snap = client.get_snapshot(include_display=False)
         fc = snap.fan_curve
-        console.print(f"Custom Fan Curve: {_fmt_bool(fc.enabled)} (hysteresis {fc.hysteresis_c}°C)")
+        console.print(f"Custom Fan Curve: {fmt_bool(fc.enabled)} (hysteresis {fc.hysteresis_c}°C)")
         console.print("  CPU:", ", ".join(f"{p.temp_c}°C->{p.rpm}" for p in fc.cpu_points))
         console.print("  GPU:", ", ".join(f"{p.temp_c}°C->{p.rpm}" for p in fc.gpu_points))
         return
-    en = action == "enable"
-    _run_action(lambda: (client.update_fan_curve(enabled=en), console.print(f"[green]Custom fan curve {'enabled' if en else 'disabled'}.[/]")))
+
+    cpu_points = _parse_curve_points(cpu_spec) if cpu_spec is not None else None
+    gpu_points = _parse_curve_points(gpu_spec) if gpu_spec is not None else None
+    if action == "set" and cpu_points is None and gpu_points is None and hysteresis is None:
+        raise click.UsageError("Specify --cpu, --gpu, and/or --hysteresis with 'fan curve set'.")
+
+    en = True if action == "enable" else (False if action == "disable" else None)
+
+    def _do() -> None:
+        res = client.update_fan_curve(
+            enabled=en,
+            cpu_points=cpu_points,
+            gpu_points=gpu_points,
+            hysteresis_c=hysteresis,
+        )
+        state = "enabled" if res.get("enabled") else "disabled"
+        console.print(f"[green]Custom fan curve updated ({state}, hysteresis {res.get('hysteresis_c')}°C).[/]")
+
+    _run_action(_do)
 
 
 # --- CPU Group ---
@@ -265,8 +230,17 @@ def cpu() -> None:
 @click.option("--pl2", type=int, default=None, help="Slow package power tracking SPPT (W).")
 @click.option("--pl3", type=int, default=None, help="Fast package power tracking FPPT (W).")
 @click.option("--temp-limit", type=int, default=None, help="CPU temperature limit (°C, requires legion_wmi_ext).")
-def cpu_pl(pl1: int | None, pl2: int | None, pl3: int | None, temp_limit: int | None) -> None:
-    """Set CPU PL1/PL2/PL3 wattage limits."""
+@click.option("--apu-sppt", type=int, default=None, help="APU sPPT power limit (W, requires legion_wmi_ext).")
+@click.option("--cross-load", type=int, default=None, help="CPU cross-load power limit (W, requires legion_wmi_ext).")
+def cpu_pl(
+    pl1: int | None,
+    pl2: int | None,
+    pl3: int | None,
+    temp_limit: int | None,
+    apu_sppt: int | None,
+    cross_load: int | None,
+) -> None:
+    """Set CPU PL1/PL2/PL3 wattage and WMI extended thermal/power limits."""
     client = LegionClient()
 
     def _do() -> None:
@@ -282,8 +256,14 @@ def cpu_pl(pl1: int | None, pl2: int | None, pl3: int | None, temp_limit: int | 
         if temp_limit is not None:
             client.set_cpu_ext("cpu_temp_limit", temp_limit)
             console.print(f"[green]CPU Temp Limit set to {temp_limit}°C[/]")
-        if all(x is None for x in (pl1, pl2, pl3, temp_limit)):
-            for k, v in client.pf.get_cpu_limits().items():
+        if apu_sppt is not None:
+            client.set_cpu_ext("apu_sppt_limit", apu_sppt)
+            console.print(f"[green]APU sPPT Limit set to {apu_sppt}W[/]")
+        if cross_load is not None:
+            client.set_cpu_ext("cpu_cross_load", cross_load)
+            console.print(f"[green]CPU Cross-Load Limit set to {cross_load}W[/]")
+        if all(x is None for x in (pl1, pl2, pl3, temp_limit, apu_sppt, cross_load)):
+            for k, v in client.get_cpu_limits().items():
                 console.print(f"{k}: [bold]{v.current_w}W[/] (default {v.default_w}W, {v.min_w}..{v.max_w}W)")
 
     _run_action(_do)
@@ -405,7 +385,7 @@ def battery(charge_mode: str) -> None:
 
 @main.group("system")
 def system_grp() -> None:
-    """Toggle EC/WMI hardware switches (USB always-on, Fn-Lock, Camera, KBD backlight)."""
+    """Toggle EC/WMI hardware switches (USB always-on, Fn-Lock, Camera, KBD backlight, Locks)."""
 
 
 @system_grp.command("usb")
@@ -448,6 +428,13 @@ def sys_winkey(state: str) -> None:
 def sys_touchpad(state: str) -> None:
     en = _parse_bool(state)
     _run_action(lambda: (LegionClient().set_ext_toggle("touchpad_lock", en), console.print(f"[green]Touchpad Lock: {'ON' if en else 'OFF'}[/]")))
+
+
+@system_grp.command("flip-to-start")
+@click.argument("state")
+def sys_flip_to_start(state: str) -> None:
+    en = _parse_bool(state)
+    _run_action(lambda: (LegionClient().set_ext_toggle("flip_to_start", en), console.print(f"[green]Flip-to-Start: {'ON' if en else 'OFF'}[/]")))
 
 
 # --- Daemon & TUI ---

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from legionctl.core.sysfs import (
-    HardwareUnsupportedError,
     find_battery,
     find_ext_module,
     find_kbd_backlight,
@@ -15,6 +15,7 @@ from legionctl.core.sysfs import (
     read_text,
     write_text,
 )
+from legionctl.errors import HardwareUnsupportedError
 
 
 @dataclass
@@ -34,6 +35,26 @@ class SystemStatus:
     flip_to_start: bool | None
     win_key_lock: bool | None
     touchpad_lock: bool | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SystemStatus":
+        return cls(
+            battery_capacity_pct=data.get("battery_capacity_pct"),
+            battery_status=data.get("battery_status"),
+            battery_power_w=data.get("battery_power_w"),
+            ac_online=data.get("ac_online"),
+            charge_mode=str(data.get("charge_mode", "normal")),
+            conservation_mode=data.get("conservation_mode"),
+            rapid_charge=data.get("rapid_charge"),
+            usb_charging=data.get("usb_charging"),
+            fn_lock=data.get("fn_lock"),
+            camera_power=data.get("camera_power"),
+            kbd_backlight=data.get("kbd_backlight"),
+            kbd_backlight_max=data.get("kbd_backlight_max"),
+            flip_to_start=data.get("flip_to_start"),
+            win_key_lock=data.get("win_key_lock"),
+            touchpad_lock=data.get("touchpad_lock"),
+        )
 
 
 class SystemController:
