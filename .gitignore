@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+venv/
+
+# Linux kernel module build artifacts
+kmod/*.ko
+kmod/*.o
+kmod/*.mod
+kmod/*.mod.c
+kmod/.*.cmd
+kmod/.module-common.o
+kmod/Module.symvers
+kmod/modules.order
+kmod/.cache.mk
+*.symvers
