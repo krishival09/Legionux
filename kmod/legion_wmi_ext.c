@@ -40,6 +40,7 @@ MODULE_LICENSE("GPL");
 #define GZ_IS_SUPPORT_OD	49
 #define GZ_GET_OD_STATUS	50
 #define GZ_SET_OD_STATUS	51
+#define GZ_GET_SMARTFAN_MODE	45
 #define GZ_IS_SUPPORT_IGPU	63
 #define GZ_GET_IGPU_STATUS	64
 #define GZ_SET_IGPU_STATUS	65
@@ -87,7 +88,7 @@ static int eval_wmi_u32(const char *guid, u32 method_id,
 			const void *in_buf, size_t in_len, u32 *out_val)
 {
 	struct acpi_buffer input = {
-		.length = in_len,
+		.length = in_buf ? in_len : 0,
 		.pointer = (void *)in_buf,
 	};
 	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
@@ -99,8 +100,7 @@ static int eval_wmi_u32(const char *guid, u32 method_id,
 		return -ENODEV;
 
 	mutex_lock(&legion_wmi_lock);
-	status = wmi_evaluate_method(guid, 0, method_id,
-				     in_buf ? &input : NULL, &output);
+	status = wmi_evaluate_method(guid, 0, method_id, &input, &output);
 	mutex_unlock(&legion_wmi_lock);
 
 	if (ACPI_FAILURE(status))
@@ -140,9 +140,28 @@ static int gz_set(u32 method_id, u32 val)
 	return eval_wmi_u32(LEGION_GAMEZONE_GUID, method_id, &args, sizeof(args), &out);
 }
 
+static u32 resolve_cap_id(u32 cap_id, bool for_write)
+{
+	u32 mode = 0;
+
+	if ((cap_id & 0x0000FF00U) != 0x0000FF00U)
+		return cap_id;
+
+	if (for_write)
+		return cap_id;
+
+	if (gz_get(GZ_GET_SMARTFAN_MODE, &mode) == 0 && mode != 0)
+		return (cap_id & 0xFFFF00FFU) | ((mode & 0xFFU) << 8);
+
+	return cap_id;
+}
+
 static int other_get_feature(u32 cap_id, u32 *val)
 {
-	struct wmi_args_1u32 args = { .arg0 = cap_id };
+	struct wmi_args_2u32 args = {
+		.arg0 = resolve_cap_id(cap_id, false),
+		.arg1 = 0,
+	};
 
 	return eval_wmi_u32(LEGION_OTHER_GUID, OTHER_GET_FEATURE_VALUE,
 			    &args, sizeof(args), val);
@@ -150,7 +169,10 @@ static int other_get_feature(u32 cap_id, u32 *val)
 
 static int other_set_feature(u32 cap_id, u32 val)
 {
-	struct wmi_args_2u32 args = { .arg0 = cap_id, .arg1 = val };
+	struct wmi_args_2u32 args = {
+		.arg0 = resolve_cap_id(cap_id, true),
+		.arg1 = val,
+	};
 	u32 out = 0;
 
 	return eval_wmi_u32(LEGION_OTHER_GUID, OTHER_SET_FEATURE_VALUE,
@@ -260,9 +282,44 @@ static ssize_t _name##_store(struct kobject *kobj, struct kobj_attribute *attr,	
 static struct kobj_attribute attr_##_name = __ATTR_RW(_name)
 
 DEFINE_GZ_ATTR(gsync_status, GZ_GET_GSYNC_STATUS, GZ_SET_GSYNC_STATUS, 0, 1);
-DEFINE_GZ_ATTR(igpu_mode, GZ_GET_IGPU_STATUS, GZ_SET_IGPU_STATUS, 0, 2);
 DEFINE_GZ_ATTR(win_key_lock, GZ_GET_WINKEY_STATUS, GZ_SET_WINKEY_STATUS, 0, 1);
 DEFINE_GZ_ATTR(touchpad_lock, GZ_GET_TP_STATUS, GZ_SET_TP_STATUS, 0, 1);
+
+/* iGPU Mode: try GameZone if supported, fall back to LENOVO_OTHER_METHOD CAP_IGPU_MODE */
+static ssize_t igpu_mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 sup = 0, val = 0;
+	int ret;
+
+	if (gz_get(GZ_IS_SUPPORT_IGPU, &sup) == 0 && sup) {
+		ret = gz_get(GZ_GET_IGPU_STATUS, &val);
+		if (ret == 0)
+			return sysfs_emit(buf, "%u\n", val);
+	}
+	ret = other_get_feature(CAP_IGPU_MODE, &val);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t igpu_mode_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u32 sup = 0, val;
+	int ret;
+
+	if (kstrtou32(buf, 0, &val) || val > 2)
+		return -EINVAL;
+
+	if (gz_get(GZ_IS_SUPPORT_IGPU, &sup) == 0 && sup) {
+		ret = gz_set(GZ_SET_IGPU_STATUS, val);
+		if (ret == 0)
+			return count;
+	}
+	ret = other_set_feature(CAP_IGPU_MODE, val);
+	return ret ? ret : count;
+}
+static struct kobj_attribute attr_igpu_mode = __ATTR_RW(igpu_mode);
 
 /* Panel Overdrive: try GameZone first, fall back to LENOVO_OTHER_METHOD CAP_OVERDRIVE */
 static ssize_t overdrive_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
