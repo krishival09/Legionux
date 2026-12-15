@@ -36,6 +36,13 @@ This installs the companion kernel module (`legion_wmi_ext.ko`), the root backgr
 sudo ./scripts/install-system.sh
 ```
 
+#### UEFI Secure Boot (If `legion_wmi_ext` Is Rejected)
+If UEFI Secure Boot is enabled, the kernel rejects unsigned out-of-tree modules (`Key was rejected by service`). `install-system.sh` still installs `legionctl` and `legionctld.service` (so thermal modes, manual/curve fans, CPU PL1/PL2/PL3, GPU power/OC, and HDR/Hz/VRR work immediately). To also load `legion_wmi_ext.ko` with Secure Boot enabled, sign and enroll a Machine Owner Key (MOK):
+```bash
+sudo ./scripts/setup-secureboot-mok.sh
+```
+Reboot once and confirm **Enroll MOK -> Continue -> Yes -> (password) -> Reboot** on the blue UEFI screen.
+
 Once installed, every CLI/TUI command (and any GUI you build later!) works cleanly without `sudo`:
 ```bash
 legionctl tui
