@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from legionctl.client import LegionClient
+from legionctl.core.nvidia_driver import NvidiaDriverStatus
 from legionctl.core.telemetry import SystemSnapshot
 
 TABS = [
@@ -15,6 +16,7 @@ TABS = [
     "3:GPU & OC",
     "4:Display & HDR",
     "5:Battery & Sys",
+    "6:NVIDIA Driver",
 ]
 
 
@@ -32,15 +34,43 @@ class LegionTUI:
         self.client = LegionClient()
         self.tab = 0
         self.sel = 0
-        self.status_msg = "Use 1-5/Tab to switch tabs, Up/Down to select, Left/Right/Enter to change, q to quit."
+        self.status_msg = "Use 1-6/Tab to switch tabs, Up/Down to select, Left/Right/Enter to change, q to quit."
         self.status_is_err = False
         self.snap: SystemSnapshot = self.client.get_snapshot()
         self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
+        self.nv_status: NvidiaDriverStatus | None = None
+        self._nv_job_id: str | None = None
         self._last_refresh = time.monotonic()
 
-    def _refresh(self) -> None:
+    def _refresh_nvidia(self) -> None:
+        try:
+            self.nv_status = self.client.get_nvidia_status()
+        except Exception:
+            pass
+
+    def _poll_nvidia_job(self) -> None:
+        if not self._nv_job_id:
+            return
+        st = self.client.get_nvidia_job_status(job_id=self._nv_job_id, since=0)
+        state = st.get("state")
+        if state == "running":
+            logs = st.get("logs") or []
+            tail = logs[-1] if logs else "working..."
+            self._set_msg(f"[NVIDIA {st.get('action')}] {tail[:60]}")
+        elif state == "ok":
+            self._nv_job_id = None
+            self._refresh_nvidia()
+            self._set_msg(f"NVIDIA {st.get('action')} finished cleanly (reboot if kernel/modprobe changed).")
+        elif state == "failed":
+            self._nv_job_id = None
+            self._set_msg(f"NVIDIA {st.get('action')} failed: {st.get('error')}", err=True)
+
+    def _refresh(self, include_nv: bool = False) -> None:
         self.snap = self.client.get_snapshot()
         self.daemon_up = self.snap.daemon_running or self.client.daemon_available()
+        if include_nv or self.tab == 5 or self.nv_status is None:
+            self._refresh_nvidia()
+        self._poll_nvidia_job()
         self._last_refresh = time.monotonic()
 
     def _set_msg(self, msg: str, err: bool = False) -> None:
@@ -149,15 +179,99 @@ class LegionTUI:
                 ("Panel Overdrive (WMI OD)", self._onoff(disp.overdrive if disp else None), ("toggle_od", None)),
             ]
 
+        if self.tab == 4:
+            return [
+                ("Battery Charge Mode", f"< {sys_st.charge_mode} >", ("cycle_battery", None)),
+                ("Always-On USB Charging", self._onoff(sys_st.usb_charging), ("vpc_toggle", "usb_charging")),
+                ("Fn-Lock", self._onoff(sys_st.fn_lock), ("vpc_toggle", "fn_lock")),
+                ("Camera Power", self._onoff(sys_st.camera_power), ("vpc_toggle", "camera_power")),
+                ("White Keyboard Backlight", f"< {sys_st.kbd_backlight}/{sys_st.kbd_backlight_max} >", ("kbd_bl", None)),
+                ("Win-Key Lock (WMI)", self._onoff(sys_st.win_key_lock), ("ext_toggle", "win_key_lock")),
+                ("Touchpad Lock (WMI)", self._onoff(sys_st.touchpad_lock), ("ext_toggle", "touchpad_lock")),
+                ("Flip-to-Start (WMI)", self._onoff(sys_st.flip_to_start), ("ext_toggle", "flip_to_start")),
+            ]
+
+        if self.nv_status is None:
+            self._refresh_nvidia()
+        nv = self.nv_status
+        if nv is None:
+            return [("NVIDIA Driver Info", "unavailable", ("nv_refresh", None))]
+
+        sm = nv.safe_mode
+        mp = nv.configured_modprobe
+        rtd3_val = mp.dynamic_power_management if mp.dynamic_power_management is not None else nv.live_params.get("DynamicPowerManagement", 2)
+        rtd3_names = {0: "off", 1: "coarse", 2: "fine", 3: "s0ix"}
+        s0ix_cfg = mp.enable_s0ix if mp.enable_s0ix is not None else bool(nv.live_params.get("EnableS0ixPowerManagement", 0))
+        rebar_cfg = mp.enable_rebar if mp.enable_rebar is not None else bool(nv.live_params.get("EnableResizableBar", 0))
+        vram_cfg = mp.preserve_vram if mp.preserve_vram is not None else bool(nv.live_params.get("PreserveVideoMemoryAllocations", 1))
+        clk_s = "Unlocked" if not gpu.gpu_clock_mhz else f"Now {gpu.gpu_clock_mhz} MHz"
+
         return [
-            ("Battery Charge Mode", f"< {sys_st.charge_mode} >", ("cycle_battery", None)),
-            ("Always-On USB Charging", self._onoff(sys_st.usb_charging), ("vpc_toggle", "usb_charging")),
-            ("Fn-Lock", self._onoff(sys_st.fn_lock), ("vpc_toggle", "fn_lock")),
-            ("Camera Power", self._onoff(sys_st.camera_power), ("vpc_toggle", "camera_power")),
-            ("White Keyboard Backlight", f"< {sys_st.kbd_backlight}/{sys_st.kbd_backlight_max} >", ("kbd_bl", None)),
-            ("Win-Key Lock (WMI)", self._onoff(sys_st.win_key_lock), ("ext_toggle", "win_key_lock")),
-            ("Touchpad Lock (WMI)", self._onoff(sys_st.touchpad_lock), ("ext_toggle", "touchpad_lock")),
-            ("Flip-to-Start (WMI)", self._onoff(sys_st.flip_to_start), ("ext_toggle", "flip_to_start")),
+            (
+                "Safe Driver Mode (iGPU Fallback)",
+                "ACTIVE (iGPU)" if sm.safe_mode_active else "OFF (Normal)",
+                ("nv_toggle_safemode", None),
+            ),
+            (
+                "Crash Recovery Watchdog",
+                "ON" if sm.watchdog_enabled else "OFF",
+                ("nv_toggle_watchdog", None),
+            ),
+            (
+                f"Driver ({nv.installed_branch or 'none'} | {nv.installed_version or '?'})",
+                f"[Update -> {nv.candidate_version or nv.latest_branch}]" if nv.update_available else "[Enter to update]",
+                ("nv_update", None),
+            ),
+            (
+                "Rollback NVIDIA Driver",
+                nv.last_rollback_target or "Enter for previous branch",
+                ("nv_rollback", None),
+            ),
+            (
+                "APT Package Pin (Hold)",
+                f"HELD ({len(nv.held_packages)})" if nv.held_packages else "UNHELD",
+                ("nv_toggle_hold", None),
+            ),
+            (
+                "Notebook Dynamic Boost",
+                self._onoff(nv.dynamic_boost_active if nv.dynamic_boost_active is not None else nv.dynamic_boost_enabled),
+                ("nv_toggle_boost", None),
+            ),
+            (
+                "NVML Persistence Mode",
+                self._onoff(nv.persistence_mode),
+                ("nv_toggle_persistence", None),
+            ),
+            (
+                "PRIME Profile (Reboot)",
+                f"< {nv.prime_mode or 'on-demand'} >",
+                ("nv_cycle_prime", None),
+            ),
+            (
+                "GPU Clock Cap Preset",
+                f"< {clk_s} >",
+                ("nv_cycle_clkcap", None),
+            ),
+            (
+                "S0ix Modern Standby (Reboot)",
+                self._onoff(s0ix_cfg),
+                ("nv_toggle_s0ix", s0ix_cfg),
+            ),
+            (
+                "Runtime D3 Mode (Reboot)",
+                f"< {rtd3_names.get(int(rtd3_val), str(rtd3_val))} >",
+                ("nv_cycle_rtd3", int(rtd3_val)),
+            ),
+            (
+                "PCIe Resizable BAR (Reboot)",
+                self._onoff(rebar_cfg),
+                ("nv_toggle_rebar", rebar_cfg),
+            ),
+            (
+                "Preserve VRAM on Suspend (Reboot)",
+                self._onoff(vram_cfg),
+                ("nv_toggle_vram", vram_cfg),
+            ),
         ]
 
     @staticmethod
@@ -295,7 +409,81 @@ class LegionTUI:
                 nxt = (cur + (delta or 1)) % (mx + 1)
                 self.client.set_kbd_backlight(nxt)
                 self._set_msg(f"Keyboard backlight -> {nxt}/{mx}")
-            self._refresh()
+            elif kind == "nv_refresh":
+                self._refresh_nvidia()
+                self._set_msg("Refreshed NVIDIA driver info.")
+            elif kind == "nv_toggle_watchdog":
+                cur = bool(self.nv_status.safe_mode.watchdog_enabled) if self.nv_status else True
+                self.client.set_nvidia_watchdog(not cur)
+                self._set_msg(f"NVIDIA Crash Watchdog -> {'ON' if not cur else 'OFF'}")
+            elif kind == "nv_toggle_safemode":
+                cur = bool(self.nv_status.safe_mode.safe_mode_active) if self.nv_status else False
+                act = "safe_mode_off" if cur else "safe_mode_on"
+                job = self.client.run_nvidia_job(act, {}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg(f"Started {act}...")
+            elif kind == "nv_update":
+                job = self.client.run_nvidia_job("update", {"latest": False}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg("Started Ubuntu NVIDIA driver update job...")
+            elif kind == "nv_rollback":
+                job = self.client.run_nvidia_job("rollback", {}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg("Started NVIDIA driver rollback job...")
+            elif kind == "nv_toggle_hold":
+                held_now = bool(self.nv_status and self.nv_status.held_packages)
+                self.client.set_nvidia_hold(not held_now)
+                self._set_msg(f"NVIDIA APT Hold -> {'HELD' if not held_now else 'UNHELD'}")
+            elif kind == "nv_toggle_boost":
+                cur = bool(self.nv_status and (self.nv_status.dynamic_boost_active or self.nv_status.dynamic_boost_enabled))
+                self.client.set_nvidia_boost(not cur)
+                self._set_msg(f"Dynamic Boost (nvidia-powerd) -> {'ON' if not cur else 'OFF'}")
+            elif kind == "nv_toggle_persistence":
+                cur = bool(self.nv_status and self.nv_status.persistence_mode)
+                self.client.set_nvidia_persistence(not cur)
+                self._set_msg(f"Persistence Mode -> {'ON' if not cur else 'OFF'}")
+            elif kind == "nv_cycle_prime":
+                modes = ["on-demand", "nvidia", "intel"]
+                cur = (self.nv_status.prime_mode if self.nv_status else "on-demand") or "on-demand"
+                cur_m = cur if cur in modes else "on-demand"
+                nxt = modes[(modes.index(cur_m) + (delta or 1)) % len(modes)]
+                self.client.set_nvidia_prime(nxt)
+                self._set_msg(f"PRIME profile -> {nxt} (reboot required)")
+            elif kind == "nv_cycle_clkcap":
+                caps = [None, 1500, 1800, 2100]
+                cur_idx = getattr(self, "_clk_cap_idx", 0)
+                nxt_idx = (cur_idx + (delta or 1)) % len(caps)
+                self._clk_cap_idx = nxt_idx
+                cap = caps[nxt_idx]
+                if cap is None:
+                    self.client.set_nvidia_clocks(reset=True)
+                    self._set_msg("GPU Clocks unlocked (auto boost).")
+                else:
+                    self.client.set_nvidia_clocks(min_mhz=210, max_mhz=cap)
+                    self._set_msg(f"GPU Clock cap -> 210..{cap} MHz")
+            elif kind == "nv_toggle_s0ix":
+                nxt = not bool(arg)
+                job = self.client.run_nvidia_job("modprobe_update", {"enable_s0ix": nxt}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg(f"Applying S0ix={nxt} + initramfs update...")
+            elif kind == "nv_cycle_rtd3":
+                modes = ["off", "coarse", "fine", "s0ix"]
+                cur_m = modes[arg] if 0 <= int(arg) < len(modes) else "fine"
+                nxt = modes[(modes.index(cur_m) + (delta or 1)) % len(modes)]
+                job = self.client.run_nvidia_job("modprobe_update", {"dynamic_power_management": nxt}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg(f"Applying RTD3={nxt} + initramfs update...")
+            elif kind == "nv_toggle_rebar":
+                nxt = not bool(arg)
+                job = self.client.run_nvidia_job("modprobe_update", {"enable_rebar": nxt}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg(f"Applying ReBAR={nxt} + initramfs update...")
+            elif kind == "nv_toggle_vram":
+                nxt = not bool(arg)
+                job = self.client.run_nvidia_job("modprobe_update", {"preserve_vram": nxt}, wait=False)
+                self._nv_job_id = job.get("job_id")
+                self._set_msg(f"Applying PreserveVRAM={nxt} + initramfs update...")
+            self._refresh(include_nv=kind.startswith("nv_"))
         except Exception as exc:
             self._set_msg(str(exc), err=True)
 
@@ -380,9 +568,9 @@ class LegionTUI:
             if ch in (ord("q"), ord("Q"), 27):
                 break
             if ch in (ord("r"), ord("R")):
-                self._refresh()
+                self._refresh(include_nv=True)
                 self._set_msg("Refreshed hardware telemetry.")
-            elif ord("1") <= ch <= ord("5"):
+            elif ord("1") <= ch <= ord("6"):
                 self.tab = ch - ord("1")
                 self.sel = 0
             elif ch == 9:  # Tab

@@ -9,12 +9,20 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from legionctl.config import DEFAULT_SOCKET_PATH, load_config, save_config
 from legionctl.core.display import DisplayController, DisplayStatus
-from legionctl.core.gpu import GpuController
+from legionctl.core.gpu import GpuController, GpuProcess
+from legionctl.core.nvidia_driver import (
+    DriverBranch,
+    DriverHistoryEntry,
+    NvidiaDriverController,
+    NvidiaDriverStatus,
+    SafeModeState,
+)
 from legionctl.core.power_fan import PowerFanController, PowerFanStatus, PowerLimitAttr
 from legionctl.core.sysfs import is_ac_online
 from legionctl.core.system_ctrl import SystemController
@@ -34,6 +42,7 @@ class LegionClient:
         self._gpu: GpuController | None = None
         self._disp: DisplayController | None = None
         self._sys: SystemController | None = None
+        self._nvidia: NvidiaDriverController | None = None
 
     @property
     def pf(self) -> PowerFanController:
@@ -59,6 +68,12 @@ class LegionClient:
             self._sys = SystemController()
         return self._sys
 
+    @property
+    def nvidia(self) -> NvidiaDriverController:
+        if self._nvidia is None:
+            self._nvidia = NvidiaDriverController(gpu=self.gpu)
+        return self._nvidia
+
     def daemon_available(self) -> bool:
         if not self.socket_path.exists():
             return False
@@ -68,10 +83,10 @@ class LegionClient:
         except Exception:
             return False
 
-    def _rpc(self, method: str, params: dict[str, Any]) -> Any:
+    def _rpc(self, method: str, params: dict[str, Any], timeout: float = 5.0) -> Any:
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(5.0)
+            s.settimeout(timeout)
             try:
                 s.connect(str(self.socket_path))
                 payload = (json.dumps({"method": method, "params": params}) + "\n").encode("utf-8")
@@ -315,3 +330,248 @@ class LegionClient:
             lambda: {"level": self.sys.set_kbd_backlight(level)},
         )
         return int(res["level"])
+
+    # --- NVIDIA Driver Management, Settings & Safe Mode ---
+    def get_nvidia_status(self) -> NvidiaDriverStatus:
+        raw = self._call_priv(
+            "nvidia_status",
+            {},
+            lambda: self.nvidia.get_status().to_dict(),
+        )
+        return NvidiaDriverStatus.from_dict(raw)
+
+    def list_nvidia_branches(
+        self, include_server: bool = False, include_incompatible: bool = False
+    ) -> list[DriverBranch]:
+        raw = self._call_priv(
+            "nvidia_list",
+            {"include_server": include_server, "include_incompatible": include_incompatible},
+            lambda: {
+                "branches": [
+                    b.to_dict()
+                    for b in self.nvidia.list_branches(
+                        include_server=include_server,
+                        include_incompatible=include_incompatible,
+                    )
+                ]
+            },
+        )
+        return [DriverBranch.from_dict(b) for b in raw.get("branches", [])]
+
+    def get_nvidia_history(self) -> list[DriverHistoryEntry]:
+        raw = self._call_priv(
+            "nvidia_history",
+            {},
+            lambda: {"entries": [e.to_dict() for e in self.nvidia.get_history()]},
+        )
+        return [DriverHistoryEntry.from_dict(e) for e in raw.get("entries", [])]
+
+    def get_nvidia_processes(self) -> list[GpuProcess]:
+        raw = self._call_priv(
+            "nvidia_processes",
+            {},
+            lambda: {"processes": [p.to_dict() for p in self.gpu.get_processes()]},
+        )
+        return [
+            GpuProcess(
+                pid=int(p["pid"]),
+                name=str(p["name"]),
+                used_memory_mb=int(p["used_memory_mb"]),
+                kind=str(p["kind"]),
+            )
+            for p in raw.get("processes", [])
+        ]
+
+    def set_nvidia_hold(self, held: bool) -> list[str]:
+        res = self._call_priv(
+            "nvidia_hold",
+            {"held": held},
+            lambda: {"held": held, "packages": self.nvidia.set_hold(held)},
+        )
+        return list(res.get("packages", []))
+
+    def set_nvidia_persistence(self, enabled: bool) -> bool:
+        res = self._call_priv(
+            "nvidia_set_persistence",
+            {"enabled": enabled},
+            lambda: {"persistence_mode": self.gpu.set_persistence_mode(enabled)},
+        )
+        return bool(res.get("persistence_mode", enabled))
+
+    def set_nvidia_boost(self, enabled: bool) -> bool:
+        res = self._call_priv(
+            "nvidia_set_boost",
+            {"enabled": enabled},
+            lambda: {"dynamic_boost": self.nvidia.set_dynamic_boost(enabled)},
+        )
+        return bool(res.get("dynamic_boost", enabled))
+
+    def set_nvidia_compute_mode(self, mode: str) -> str:
+        res = self._call_priv(
+            "nvidia_set_compute_mode",
+            {"mode": mode},
+            lambda: {"compute_mode": self.gpu.set_compute_mode(mode)},
+        )
+        return str(res.get("compute_mode", mode))
+
+    def set_nvidia_clocks(
+        self,
+        *,
+        min_mhz: int | None = None,
+        max_mhz: int | None = None,
+        mem_min_mhz: int | None = None,
+        mem_max_mhz: int | None = None,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"reset": reset}
+        if min_mhz is not None:
+            params["min_mhz"] = min_mhz
+        if max_mhz is not None:
+            params["max_mhz"] = max_mhz
+        if mem_min_mhz is not None:
+            params["mem_min_mhz"] = mem_min_mhz
+        if mem_max_mhz is not None:
+            params["mem_max_mhz"] = mem_max_mhz
+
+        def _direct() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            if reset:
+                self.gpu.reset_locked_gpu_clocks()
+                try:
+                    self.gpu.reset_locked_mem_clocks()
+                except Exception:
+                    pass
+                return {"reset": True}
+            if min_mhz is not None or max_mhz is not None:
+                assert max_mhz is not None
+                out["gpu_clocks"] = list(self.gpu.set_locked_gpu_clocks(min_mhz or 0, max_mhz))
+            if mem_min_mhz is not None or mem_max_mhz is not None:
+                assert mem_max_mhz is not None
+                out["mem_clocks"] = list(self.gpu.set_locked_mem_clocks(mem_min_mhz or 0, mem_max_mhz))
+            return out
+
+        return self._call_priv("nvidia_set_clocks", params, _direct)
+
+    def set_nvidia_prime(self, mode: str) -> dict[str, Any]:
+        return self._call_priv(
+            "nvidia_set_prime",
+            {"mode": mode},
+            lambda: {"prime_mode": self.nvidia.set_prime_mode(mode), "reboot_required": True},
+        )
+
+    def set_nvidia_watchdog(self, enabled: bool) -> SafeModeState:
+        res = self._call_priv(
+            "nvidia_set_watchdog",
+            {"enabled": enabled},
+            lambda: self.nvidia.set_watchdog_enabled(enabled).to_dict(),
+        )
+        return SafeModeState.from_dict(res)
+
+    def run_nvidia_boot_guard(self, *, dry_run: bool = False) -> dict[str, Any]:
+        return self.nvidia.run_boot_guard(dry_run=dry_run)
+
+    def get_nvidia_job_status(self, job_id: str | None = None, since: int = 0) -> dict[str, Any]:
+        if self.socket_path.exists():
+            try:
+                return self._rpc("nvidia_job_status", {"job_id": job_id, "since": since})
+            except DaemonConnectionError:
+                pass
+        return {"job_id": None, "state": "idle", "logs": [], "next_offset": 0}
+
+    def run_nvidia_job(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        on_line: Callable[[str], None] | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        p = dict(params or {})
+
+        def _direct() -> Any:
+            if action in ("update", "install"):
+                res = self.nvidia.install_or_update(
+                    target_branch=p.get("branch"),
+                    latest=bool(p.get("latest", False)),
+                    target_version=p.get("version"),
+                    hold_after=bool(p.get("hold", False)),
+                    force_proprietary=bool(p.get("force_proprietary", False)),
+                    log_cb=on_line,
+                )
+            elif action == "rollback":
+                res = self.nvidia.rollback(
+                    target=p.get("target"),
+                    hold=bool(p.get("hold", False)),
+                    restore_settings=bool(p.get("restore_settings", False)),
+                    log_cb=on_line,
+                )
+            elif action == "safe_mode_on":
+                res = self.nvidia.enable_safe_mode(
+                    str(p.get("reason") or "Manual Safe Driver Mode activation"),
+                    update_initramfs=bool(p.get("update_initramfs", True)),
+                    log_cb=on_line,
+                ).to_dict()
+            elif action == "safe_mode_off":
+                res = self.nvidia.disable_safe_mode(
+                    restore_prime=p.get("restore_prime"),
+                    update_initramfs=bool(p.get("update_initramfs", True)),
+                    log_cb=on_line,
+                ).to_dict()
+            elif action == "modprobe_update":
+                res = self.nvidia.update_modprobe_config(
+                    dynamic_power_management=p.get("dynamic_power_management"),
+                    dynamic_power_vram_threshold=p.get("dynamic_power_vram_threshold"),
+                    enable_s0ix=p.get("enable_s0ix"),
+                    preserve_vram=p.get("preserve_vram"),
+                    enable_rebar=p.get("enable_rebar"),
+                    drm_modeset=p.get("drm_modeset"),
+                    drm_fbdev=p.get("drm_fbdev"),
+                    update_initramfs=bool(p.get("update_initramfs", True)),
+                    log_cb=on_line,
+                )
+            elif action == "modprobe_reset":
+                res = self.nvidia.reset_modprobe_config(
+                    update_initramfs=bool(p.get("update_initramfs", True)),
+                    log_cb=on_line,
+                )
+            else:
+                raise ValueError(f"Unknown NVIDIA driver job action: {action}")
+            return {"job_id": "direct", "action": action, "state": "ok", "result": res}
+
+        if not self.socket_path.exists():
+            return _direct()
+        try:
+            started = self._rpc("nvidia_job_start", {"action": action, "params": p}, timeout=10.0)
+        except DaemonConnectionError:
+            return _direct()
+        except ValueError as exc:
+            if str(exc).startswith("Unknown RPC method:"):
+                return _direct()
+            raise
+
+        if not wait:
+            return started
+
+        job_id = started["job_id"]
+        offset = 0
+        while True:
+            st = self._rpc("nvidia_job_status", {"job_id": job_id, "since": offset}, timeout=10.0)
+            for line in st.get("logs") or []:
+                if on_line:
+                    on_line(line)
+            offset = int(st.get("next_offset", offset))
+            if st["state"] == "ok":
+                return st
+            if st["state"] == "failed":
+                err_type = st.get("error_type", "")
+                msg = st.get("error", "NVIDIA driver job failed")
+                if err_type == "HardwarePolicyError":
+                    raise HardwarePolicyError(msg)
+                if err_type == "HardwarePermissionError":
+                    raise HardwarePermissionError(msg)
+                if err_type == "HardwareUnsupportedError":
+                    raise HardwareUnsupportedError(msg)
+                if err_type == "ValueError":
+                    raise ValueError(msg)
+                raise RuntimeError(msg)
+            time.sleep(0.4)

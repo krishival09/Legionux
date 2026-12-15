@@ -6,8 +6,9 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   exit 1
 fi
 
-systemctl disable --now legionctld.service 2>/dev/null || true
-rm -f /etc/systemd/system/legionctld.service
+systemctl disable --now legionctld.service legionctl-nvidia-guard.service 2>/dev/null || true
+rm -f /etc/systemd/system/legionctld.service /etc/systemd/system/legionctl-nvidia-guard.service
+rm -f /etc/modprobe.d/99-legionctl-nvidia-safemode.conf
 systemctl daemon-reload
 
 modprobe -r legion_wmi_ext 2>/dev/null || true

@@ -11,7 +11,14 @@ import click
 from rich.console import Console
 
 from legionctl import __version__
-from legionctl.cli_render import fmt_bool, render_status
+from legionctl.cli_render import (
+    fmt_bool,
+    render_nvidia_branches,
+    render_nvidia_history,
+    render_nvidia_processes,
+    render_nvidia_status,
+    render_status,
+)
 from legionctl.client import LegionClient
 from legionctl.config import DEFAULT_SOCKET_PATH
 from legionctl.errors import (
@@ -480,6 +487,358 @@ def sys_touchpad(state: str) -> None:
 def sys_flip_to_start(state: str) -> None:
     en = _parse_bool(state)
     _run_action(lambda: (LegionClient().set_ext_toggle("flip_to_start", en), console.print(f"[green]Flip-to-Start: {'ON' if en else 'OFF'}[/]")))
+
+
+# --- NVIDIA Driver Group (Ubuntu Official Repos, Rollback, Settings & Safe Mode) ---
+@main.group("nvidia")
+def nvidia_grp() -> None:
+    """Manage Ubuntu NVIDIA drivers, updates, rollback, settings, and Safe Driver Mode."""
+
+
+@nvidia_grp.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Output NVIDIA driver status as JSON.")
+def nv_status(as_json: bool) -> None:
+    """Show NVIDIA driver branch, Safe Mode, and runtime/kernel module parameters."""
+    st = LegionClient().get_nvidia_status()
+    if as_json:
+        click.echo(json.dumps(st.to_dict(), indent=2))
+        return
+    render_nvidia_status(console, st)
+
+
+@nvidia_grp.command("list")
+@click.option("--include-server", is_flag=True, help="Include -server branches.")
+@click.option("--all", "show_all", is_flag=True, help="Include incompatible proprietary branches.")
+def nv_list(include_server: bool, show_all: bool) -> None:
+    """List available NVIDIA driver branches in Ubuntu's official repositories."""
+    branches = LegionClient().list_nvidia_branches(
+        include_server=include_server,
+        include_incompatible=show_all,
+    )
+    render_nvidia_branches(console, branches)
+
+
+@nvidia_grp.command("processes")
+def nv_processes() -> None:
+    """List processes currently using the NVIDIA GPU."""
+    render_nvidia_processes(console, LegionClient().get_nvidia_processes())
+
+
+@nvidia_grp.command("history")
+def nv_history() -> None:
+    """Show saved NVIDIA driver rollback snapshots."""
+    render_nvidia_history(console, LegionClient().get_nvidia_history())
+
+
+@nvidia_grp.command("update")
+@click.option("--latest", is_flag=True, help="Upgrade to the newest compatible Ubuntu -open branch.")
+@click.option("--hold", "hold_after", is_flag=True, help="Pin driver packages via apt-mark hold after update.")
+def nv_update(latest: bool, hold_after: bool) -> None:
+    """Update NVIDIA driver from Ubuntu's official repositories (with pre-change snapshot)."""
+    client = LegionClient()
+
+    def _do() -> None:
+        res = client.run_nvidia_job(
+            "update",
+            {"latest": latest, "hold": hold_after},
+            on_line=lambda line: click.echo(f"  {line}"),
+        )
+        out = res.get("result") or {}
+        console.print(
+            f"[bold green]NVIDIA driver updated:[/] {out.get('package')} ({out.get('version')}) "
+            f"— reboot required to load updated kernel module."
+        )
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("install")
+@click.argument("branch")
+@click.option("--version", "target_version", default=None, help="Install specific Ubuntu APT version string.")
+@click.option("--hold", "hold_after", is_flag=True, help="Pin packages via apt-mark hold after install.")
+@click.option("--force-proprietary", is_flag=True, help="Allow non-open package even on Blackwell GPUs.")
+def nv_install(
+    branch: str,
+    target_version: str | None,
+    hold_after: bool,
+    force_proprietary: bool,
+) -> None:
+    """Install/switch to a specific Ubuntu NVIDIA branch (e.g. 620-open, 595-open, 580-open)."""
+    client = LegionClient()
+
+    def _do() -> None:
+        res = client.run_nvidia_job(
+            "install",
+            {
+                "branch": branch,
+                "version": target_version,
+                "hold": hold_after,
+                "force_proprietary": force_proprietary,
+            },
+            on_line=lambda line: click.echo(f"  {line}"),
+        )
+        out = res.get("result") or {}
+        console.print(
+            f"[bold green]Installed NVIDIA branch:[/] {out.get('package')} ({out.get('version')}) "
+            f"— reboot required."
+        )
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("rollback")
+@click.argument("target", required=False)
+@click.option("--hold", is_flag=True, help="Hold the rolled-back driver packages afterwards.")
+@click.option("--restore-settings", is_flag=True, help="Restore saved PRIME & modprobe settings from snapshot.")
+def nv_rollback(target: str | None, hold: bool, restore_settings: bool) -> None:
+    """Roll back to previous driver snapshot (#id, branch name, or last saved)."""
+    client = LegionClient()
+
+    def _do() -> None:
+        res = client.run_nvidia_job(
+            "rollback",
+            {"target": target, "hold": hold, "restore_settings": restore_settings},
+            on_line=lambda line: click.echo(f"  {line}"),
+        )
+        out = res.get("result") or {}
+        console.print(
+            f"[bold green]Rolled back NVIDIA driver to:[/] {out.get('package')} ({out.get('version')}) "
+            f"— reboot required."
+        )
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("hold")
+def nv_hold() -> None:
+    """Pin installed NVIDIA driver packages so apt upgrade won't overwrite them."""
+    _run_action(
+        lambda: console.print(
+            f"[green]Held {len(LegionClient().set_nvidia_hold(True))} NVIDIA packages via apt-mark hold.[/]"
+        )
+    )
+
+
+@nvidia_grp.command("unhold")
+def nv_unhold() -> None:
+    """Unpin held NVIDIA driver packages."""
+    _run_action(
+        lambda: (LegionClient().set_nvidia_hold(False), console.print("[green]NVIDIA packages unheld.[/]"))
+    )
+
+
+@nvidia_grp.command("safe-mode")
+@click.argument("action", type=click.Choice(["on", "off", "status"]))
+@click.option("--reason", default="Manual Safe Driver Mode activation", help="Reason recorded in Safe Mode state.")
+def nv_safe_mode(action: str, reason: str) -> None:
+    """Switch to/from Safe Driver Mode (iGPU-only fallback with blacklisted NVIDIA modules)."""
+    client = LegionClient()
+    if action == "status":
+        st = client.get_nvidia_status().safe_mode
+        console.print(
+            f"Safe Driver Mode: {'[bold red]ACTIVE (iGPU)[/]' if st.safe_mode_active else '[green]OFF (Normal)[/]'} "
+            f"| Watchdog: {fmt_bool(st.watchdog_enabled)}"
+        )
+        if st.safe_mode_reason:
+            console.print(f"Reason: {st.safe_mode_reason}")
+        return
+
+    def _do() -> None:
+        if action == "on":
+            client.run_nvidia_job(
+                "safe_mode_on",
+                {"reason": reason},
+                on_line=lambda line: click.echo(f"  {line}"),
+            )
+            console.print("[bold yellow]Safe Driver Mode ENABLED (iGPU fallback). Reboot to ensure clean display state.[/]")
+        else:
+            client.run_nvidia_job(
+                "safe_mode_off",
+                {},
+                on_line=lambda line: click.echo(f"  {line}"),
+            )
+            console.print("[bold green]Safe Driver Mode DISABLED. Reboot to re-enable the NVIDIA driver.[/]")
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("watchdog")
+@click.argument("state")
+def nv_watchdog(state: str) -> None:
+    """Enable or disable automatic NVIDIA crash recovery (on | off)."""
+    en = _parse_bool(state)
+    _run_action(
+        lambda: (
+            LegionClient().set_nvidia_watchdog(en),
+            console.print(f"[green]NVIDIA crash recovery watchdog set to {'ON' if en else 'OFF'}.[/]"),
+        )
+    )
+
+
+@nvidia_grp.command("guard-check")
+@click.option("--dry-run", is_flag=True, help="Report health check decision without modifying system config.")
+def nv_guard_check(dry_run: bool) -> None:
+    """Run pre-display-manager NVIDIA health check (used automatically at boot)."""
+    def _do() -> None:
+        res = LegionClient().run_nvidia_boot_guard(dry_run=dry_run)
+        console.print(f"Boot Guard: [bold]{res.get('status')}[/] — {res.get('reason') or 'OK'}")
+        for crash in res.get("crashes") or []:
+            console.print(f"  [yellow]Kernel fault:[/] {crash}")
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("persistence")
+@click.argument("state")
+def nv_persistence(state: str) -> None:
+    """Toggle NVML Persistence Mode (on | off)."""
+    en = _parse_bool(state)
+    _run_action(
+        lambda: console.print(
+            f"[green]NVIDIA Persistence Mode: {'ON' if LegionClient().set_nvidia_persistence(en) else 'OFF'}[/]"
+        )
+    )
+
+
+@nvidia_grp.command("boost")
+@click.argument("state")
+def nv_boost(state: str) -> None:
+    """Toggle Notebook Dynamic Boost via nvidia-powerd.service (on | off)."""
+    en = _parse_bool(state)
+    _run_action(
+        lambda: console.print(
+            f"[green]Dynamic Boost (nvidia-powerd): {'ON' if LegionClient().set_nvidia_boost(en) else 'OFF'}[/]"
+        )
+    )
+
+
+@nvidia_grp.command("clocks")
+@click.option("--min", "min_mhz", type=int, default=None, help="Minimum locked GPU graphics clock (MHz).")
+@click.option("--max", "max_mhz", type=int, default=None, help="Maximum locked GPU graphics clock (MHz).")
+@click.option("--mem-min", "mem_min_mhz", type=int, default=None, help="Minimum locked GPU memory clock (MHz).")
+@click.option("--mem-max", "mem_max_mhz", type=int, default=None, help="Maximum locked GPU memory clock (MHz).")
+@click.option("--reset", is_flag=True, help="Unlock GPU & memory clocks back to automatic boosting.")
+def nv_clocks(
+    min_mhz: int | None,
+    max_mhz: int | None,
+    mem_min_mhz: int | None,
+    mem_max_mhz: int | None,
+    reset: bool,
+) -> None:
+    """Lock/cap NVIDIA GPU or memory clocks via NVML, or --reset to unlock."""
+    if not reset and max_mhz is None and mem_max_mhz is None:
+        raise click.UsageError("Specify --max <MHz>, --mem-max <MHz>, or --reset")
+
+    def _do() -> None:
+        res = LegionClient().set_nvidia_clocks(
+            min_mhz=min_mhz,
+            max_mhz=max_mhz,
+            mem_min_mhz=mem_min_mhz,
+            mem_max_mhz=mem_max_mhz,
+            reset=reset,
+        )
+        console.print(f"[green]NVIDIA clock lock updated:[/] {res}")
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("compute-mode")
+@click.argument("mode", type=click.Choice(["default", "exclusive", "prohibited"]))
+def nv_compute_mode(mode: str) -> None:
+    """Set NVML GPU compute mode (default | exclusive | prohibited)."""
+    _run_action(
+        lambda: console.print(
+            f"[green]Compute mode set to:[/] [bold]{LegionClient().set_nvidia_compute_mode(mode)}[/]"
+        )
+    )
+
+
+@nvidia_grp.command("prime")
+@click.argument("profile", type=click.Choice(["on-demand", "nvidia", "intel"]))
+def nv_prime(profile: str) -> None:
+    """Set Ubuntu PRIME profile via prime-select (reboot/re-login required)."""
+    _run_action(
+        lambda: console.print(
+            f"[green]PRIME profile set to:[/] [bold]{LegionClient().set_nvidia_prime(profile).get('prime_mode')}[/] (reboot required)."
+        )
+    )
+
+
+def _apply_modprobe_cli(params: dict[str, object], label: str) -> None:
+    def _do() -> None:
+        LegionClient().run_nvidia_job(
+            "modprobe_update",
+            params,
+            on_line=lambda line: click.echo(f"  {line}"),
+        )
+        console.print(f"[green]{label} updated (reboot required).[/]")
+
+    _run_action(_do)
+
+
+@nvidia_grp.command("s0ix")
+@click.argument("state")
+def nv_s0ix(state: str) -> None:
+    """Enable or disable S0ix modern standby power management (reboot required)."""
+    en = _parse_bool(state)
+    _apply_modprobe_cli({"enable_s0ix": en}, f"S0ix Power Management -> {'ON' if en else 'OFF'}")
+
+
+@nvidia_grp.command("rtd3")
+@click.argument("mode", type=click.Choice(["off", "coarse", "fine", "s0ix"]))
+@click.option("--vram-threshold", type=int, default=None, help="RTD3 self-refresh VRAM threshold in MB (default 200).")
+def nv_rtd3(mode: str, vram_threshold: int | None) -> None:
+    """Configure Runtime D3 (RTD3) dynamic GPU power management (reboot required)."""
+    params: dict[str, object] = {"dynamic_power_management": mode}
+    if vram_threshold is not None:
+        params["dynamic_power_vram_threshold"] = vram_threshold
+    _apply_modprobe_cli(params, f"Runtime D3 -> {mode}")
+
+
+@nvidia_grp.command("rebar")
+@click.argument("state")
+def nv_rebar(state: str) -> None:
+    """Toggle NVreg_EnableResizableBar kernel option (reboot required)."""
+    en = _parse_bool(state)
+    _apply_modprobe_cli({"enable_rebar": en}, f"Resizable BAR -> {'ON' if en else 'OFF'}")
+
+
+@nvidia_grp.command("preserve-vram")
+@click.argument("state")
+def nv_preserve_vram(state: str) -> None:
+    """Toggle NVreg_PreserveVideoMemoryAllocations & suspend services (reboot required)."""
+    en = _parse_bool(state)
+    _apply_modprobe_cli({"preserve_vram": en}, f"Preserve VRAM on Suspend -> {'ON' if en else 'OFF'}")
+
+
+@nvidia_grp.command("drm")
+@click.option("--modeset", default=None, help="on | off")
+@click.option("--fbdev", default=None, help="on | off")
+def nv_drm(modeset: str | None, fbdev: str | None) -> None:
+    """Configure nvidia_drm kernel parameters (reboot required)."""
+    if modeset is None and fbdev is None:
+        raise click.UsageError("Specify --modeset and/or --fbdev")
+    params: dict[str, object] = {}
+    if modeset is not None:
+        params["drm_modeset"] = _parse_bool(modeset)
+    if fbdev is not None:
+        params["drm_fbdev"] = _parse_bool(fbdev)
+    _apply_modprobe_cli(params, "nvidia_drm parameters")
+
+
+@nvidia_grp.command("reset-settings")
+def nv_reset_settings() -> None:
+    """Remove LegionCtl NVIDIA modprobe drop-in back to Ubuntu defaults."""
+    _run_action(
+        lambda: (
+            LegionClient().run_nvidia_job(
+                "modprobe_reset",
+                {},
+                on_line=lambda line: click.echo(f"  {line}"),
+            ),
+            console.print("[green]Reset /etc/modprobe.d/99-legionctl-nvidia.conf to Ubuntu defaults (reboot required).[/]"),
+        )
+    )
 
 
 # --- Daemon & TUI ---

@@ -9,8 +9,10 @@ import signal
 import socket
 import stat
 import threading
+import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from legionctl.config import (
     DEFAULT_SOCKET_PATH,
@@ -21,6 +23,7 @@ from legionctl.config import (
 from legionctl.core.display import DisplayController
 from legionctl.core.fan_curve import FanCurveEngine
 from legionctl.core.gpu import GpuController
+from legionctl.core.nvidia_driver import NVIDIA_LOG_PATH, NvidiaDriverController
 from legionctl.core.power_fan import (
     BATTERY_ALLOWED_MODES,
     PowerFanController,
@@ -44,6 +47,7 @@ class LegionDaemon:
         self.gpu = GpuController()
         self.disp = DisplayController()
         self.sys = SystemController()
+        self.nvidia = NvidiaDriverController(gpu=self.gpu)
 
         self.cfg: LegionConfig = load_config()
         self.curve_engine = FanCurveEngine(self.cfg.fan_curve)
@@ -52,6 +56,11 @@ class LegionDaemon:
         self._last_curve_targets: dict[str, Any] = {}
         self._user_full_speed = False
         self._last_ac_online: bool | None = None
+        self._last_gpu_health_check = 0.0
+        self._gpu_crash_strikes = 0
+        self._driver_job_lock = threading.Lock()
+        self._driver_jobs: dict[str, dict[str, Any]] = {}
+        self._active_driver_job_id: str | None = None
         self.fingerprint = source_fingerprint(project_root())
 
     def apply_boot_settings(self) -> None:
@@ -119,7 +128,111 @@ class LegionDaemon:
                         )
                     except Exception as exc:
                         print(f"[legionctld] fan curve step error: {exc}", flush=True)
+            if time.monotonic() - self._last_gpu_health_check >= 15.0:
+                self._last_gpu_health_check = time.monotonic()
+                self._check_nvidia_watchdog()
             self._stop_event.wait(interval)
+
+    def _check_nvidia_watchdog(self) -> None:
+        try:
+            sm_state = self.nvidia.get_safe_mode_state()
+            if sm_state.safe_mode_active or not sm_state.watchdog_enabled:
+                self._gpu_crash_strikes = 0
+                return
+            if self.nvidia._get_prime_mode() == "intel":
+                self._gpu_crash_strikes = 0
+                return
+            health = self.gpu.check_health()
+            if health.ok:
+                self._gpu_crash_strikes = 0
+                return
+            crashes = self.nvidia.detect_kernel_crash_events(lines=80)
+            self._gpu_crash_strikes += 1
+            if crashes or self._gpu_crash_strikes >= 3:
+                reason = crashes[-1] if crashes else health.reason
+                print(f"[legionctld] NVIDIA crash watchdog engaging Safe Mode: {reason}", flush=True)
+                self.nvidia.enable_safe_mode(reason, update_initramfs=False)
+                self._gpu_crash_strikes = 0
+        except Exception as exc:
+            print(f"[legionctld] NVIDIA watchdog warning: {exc}", flush=True)
+
+    def _start_driver_job(
+        self,
+        action: str,
+        worker_fn: Callable[[Callable[[str], None]], Any],
+    ) -> dict[str, Any]:
+        with self._driver_job_lock:
+            if self._active_driver_job_id:
+                active = self._driver_jobs.get(self._active_driver_job_id)
+                if active and active["state"] == "running":
+                    raise RuntimeError(
+                        f"Another NVIDIA driver job ({active['action']}) is already running."
+                    )
+            job_id = uuid.uuid4().hex[:12]
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "action": action,
+                "state": "running",
+                "logs": [],
+                "result": None,
+                "error": None,
+                "error_type": None,
+            }
+            self._driver_jobs[job_id] = job
+            self._active_driver_job_id = job_id
+
+        def _append(line: str) -> None:
+            with self._driver_job_lock:
+                job["logs"].append(line)
+            try:
+                NVIDIA_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                with NVIDIA_LOG_PATH.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+        def _runner() -> None:
+            _append(f"=== NVIDIA driver job '{action}' ({job_id}) started ===")
+            try:
+                res = worker_fn(_append)
+                with self._driver_job_lock:
+                    job["result"] = res
+                    job["state"] = "ok"
+                _append(f"=== NVIDIA driver job '{action}' completed ===")
+            except Exception as exc:
+                _append(f"ERROR ({type(exc).__name__}): {exc}")
+                with self._driver_job_lock:
+                    job["error"] = str(exc)
+                    job["error_type"] = type(exc).__name__
+                    job["state"] = "failed"
+            finally:
+                with self._driver_job_lock:
+                    if self._active_driver_job_id == job_id:
+                        self._active_driver_job_id = None
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return {"job_id": job_id, "action": action, "state": "running"}
+
+    def _get_driver_job_status(self, job_id: str | None = None, since: int = 0) -> dict[str, Any]:
+        with self._driver_job_lock:
+            jid = job_id or self._active_driver_job_id
+            if jid is None and self._driver_jobs:
+                jid = list(self._driver_jobs.keys())[-1]
+            if not jid or jid not in self._driver_jobs:
+                return {"job_id": None, "state": "idle", "logs": [], "next_offset": 0}
+            job = self._driver_jobs[jid]
+            logs = job["logs"]
+            idx = max(0, min(len(logs), int(since)))
+            return {
+                "job_id": job["job_id"],
+                "action": job["action"],
+                "state": job["state"],
+                "logs": list(logs[idx:]),
+                "next_offset": len(logs),
+                "result": job["result"],
+                "error": job["error"],
+                "error_type": job["error_type"],
+            }
 
     def dispatch(self, method: str, params: dict[str, Any]) -> Any:
         with self._lock:
@@ -256,6 +369,128 @@ class LegionDaemon:
             if method == "set_kbd_backlight":
                 lvl = self.sys.set_kbd_backlight(int(params["level"]))
                 return {"level": lvl}
+
+            # --- NVIDIA Driver Management & Settings ---
+            if method == "nvidia_status":
+                return self.nvidia.get_status().to_dict()
+            if method == "nvidia_list":
+                branches = self.nvidia.list_branches(
+                    include_server=bool(params.get("include_server", False)),
+                    include_incompatible=bool(params.get("include_incompatible", False)),
+                )
+                return {"branches": [b.to_dict() for b in branches]}
+            if method == "nvidia_history":
+                return {"entries": [e.to_dict() for e in self.nvidia.get_history()]}
+            if method == "nvidia_processes":
+                return {"processes": [p.to_dict() for p in self.gpu.get_processes()]}
+            if method == "nvidia_hold":
+                held = self.nvidia.set_hold(bool(params["held"]))
+                return {"held": bool(params["held"]), "packages": held}
+            if method == "nvidia_set_persistence":
+                en = self.gpu.set_persistence_mode(bool(params["enabled"]))
+                return {"persistence_mode": en}
+            if method == "nvidia_set_boost":
+                en = self.nvidia.set_dynamic_boost(bool(params["enabled"]))
+                return {"dynamic_boost": en}
+            if method == "nvidia_set_compute_mode":
+                m = self.gpu.set_compute_mode(str(params["mode"]))
+                return {"compute_mode": m}
+            if method == "nvidia_set_prime":
+                m = self.nvidia.set_prime_mode(str(params["mode"]))
+                return {"prime_mode": m, "reboot_required": True}
+            if method == "nvidia_set_watchdog":
+                st = self.nvidia.set_watchdog_enabled(bool(params["enabled"]))
+                return st.to_dict()
+            if method == "nvidia_set_clocks":
+                out: dict[str, Any] = {}
+                if params.get("reset"):
+                    self.gpu.reset_locked_gpu_clocks()
+                    try:
+                        self.gpu.reset_locked_mem_clocks()
+                    except Exception:
+                        pass
+                    return {"reset": True}
+                if params.get("min_mhz") is not None or params.get("max_mhz") is not None:
+                    mn = int(params.get("min_mhz") or 0)
+                    mx = int(params["max_mhz"])
+                    out["gpu_clocks"] = list(self.gpu.set_locked_gpu_clocks(mn, mx))
+                if params.get("mem_min_mhz") is not None or params.get("mem_max_mhz") is not None:
+                    mmn = int(params.get("mem_min_mhz") or 0)
+                    mmx = int(params["mem_max_mhz"])
+                    out["mem_clocks"] = list(self.gpu.set_locked_mem_clocks(mmn, mmx))
+                return out
+            if method == "nvidia_job_status":
+                return self._get_driver_job_status(
+                    job_id=params.get("job_id"),
+                    since=int(params.get("since", 0)),
+                )
+            if method == "nvidia_job_start":
+                action = str(params["action"])
+                p = dict(params.get("params") or {})
+                if action in ("update", "install"):
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.install_or_update(
+                            target_branch=p.get("branch"),
+                            latest=bool(p.get("latest", False)),
+                            target_version=p.get("version"),
+                            hold_after=bool(p.get("hold", False)),
+                            force_proprietary=bool(p.get("force_proprietary", False)),
+                            log_cb=log_cb,
+                        ),
+                    )
+                if action == "rollback":
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.rollback(
+                            target=p.get("target"),
+                            hold=bool(p.get("hold", False)),
+                            restore_settings=bool(p.get("restore_settings", False)),
+                            log_cb=log_cb,
+                        ),
+                    )
+                if action == "safe_mode_on":
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.enable_safe_mode(
+                            str(p.get("reason") or "Manual Safe Driver Mode activation"),
+                            update_initramfs=bool(p.get("update_initramfs", True)),
+                            log_cb=log_cb,
+                        ).to_dict(),
+                    )
+                if action == "safe_mode_off":
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.disable_safe_mode(
+                            restore_prime=p.get("restore_prime"),
+                            update_initramfs=bool(p.get("update_initramfs", True)),
+                            log_cb=log_cb,
+                        ).to_dict(),
+                    )
+                if action == "modprobe_update":
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.update_modprobe_config(
+                            dynamic_power_management=p.get("dynamic_power_management"),
+                            dynamic_power_vram_threshold=p.get("dynamic_power_vram_threshold"),
+                            enable_s0ix=p.get("enable_s0ix"),
+                            preserve_vram=p.get("preserve_vram"),
+                            enable_rebar=p.get("enable_rebar"),
+                            drm_modeset=p.get("drm_modeset"),
+                            drm_fbdev=p.get("drm_fbdev"),
+                            update_initramfs=bool(p.get("update_initramfs", True)),
+                            log_cb=log_cb,
+                        ),
+                    )
+                if action == "modprobe_reset":
+                    return self._start_driver_job(
+                        action,
+                        lambda log_cb: self.nvidia.reset_modprobe_config(
+                            update_initramfs=bool(p.get("update_initramfs", True)),
+                            log_cb=log_cb,
+                        ),
+                    )
+                raise ValueError(f"Unknown NVIDIA driver job action: {action}")
             raise ValueError(f"Unknown RPC method: {method}")
 
     def _handle_client(self, conn: socket.socket) -> None:

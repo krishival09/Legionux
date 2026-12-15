@@ -4,21 +4,71 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from legionctl.config import DEFAULT_GPU_OC_MAX_CORE_MHZ, DEFAULT_GPU_OC_MAX_MEM_MHZ
-from legionctl.core.sysfs import find_ext_module, read_int, write_text
+from legionctl.core.sysfs import find_ext_module, read_int, read_text, write_text
 from legionctl.errors import HardwarePermissionError, HardwareUnsupportedError
 
-# NVML return codes
+# NVML return codes & constants
 NVML_SUCCESS = 0
-NVML_ERROR_NO_PERMISSION = 4
 NVML_ERROR_NOT_SUPPORTED = 3
+NVML_ERROR_NO_PERMISSION = 4
+NVML_ERROR_DRIVER_NOT_LOADED = 9
+NVML_ERROR_GPU_IS_LOST = 15
+NVML_ERROR_RESET_REQUIRED = 17
+
 NVML_TEMPERATURE_GPU = 0
 NVML_CLOCK_GRAPHICS = 0
 NVML_CLOCK_MEM = 2
+
+NVML_COMPUTE_MODE_DEFAULT = 0
+NVML_COMPUTE_MODE_PROHIBITED = 2
+NVML_COMPUTE_MODE_EXCLUSIVE_PROCESS = 3
+
+COMPUTE_MODE_MAP = {
+    "default": NVML_COMPUTE_MODE_DEFAULT,
+    "exclusive": NVML_COMPUTE_MODE_EXCLUSIVE_PROCESS,
+    "exclusive_process": NVML_COMPUTE_MODE_EXCLUSIVE_PROCESS,
+    "prohibited": NVML_COMPUTE_MODE_PROHIBITED,
+}
+COMPUTE_MODE_NAMES = {
+    NVML_COMPUTE_MODE_DEFAULT: "default",
+    NVML_COMPUTE_MODE_PROHIBITED: "prohibited",
+    NVML_COMPUTE_MODE_EXCLUSIVE_PROCESS: "exclusive",
+}
+
+_PCI_DEVICES_ROOT = Path("/sys/bus/pci/devices")
+_SYS_MODULE_NVIDIA = Path("/sys/module/nvidia")
+
+
+@dataclass
+class GpuProcess:
+    pid: int
+    name: str
+    used_memory_mb: int
+    kind: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class GpuHealthStatus:
+    ok: bool
+    pci_present: bool
+    pci_bus_id: str | None
+    runtime_power_status: str | None
+    module_loaded: bool
+    error_code: int | None
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class _NvmlUtilization(ctypes.Structure):
@@ -374,3 +424,233 @@ class GpuController:
         if not attr:
             raise ValueError(f"Unknown GPU WMI setting '{name}'. Valid: ctgp, boost, temp, gpu_to_cpu")
         write_text(ext / attr, str(value))
+
+    # --- Extended NVML Runtime Controls & Health Monitoring ---
+    @staticmethod
+    def find_nvidia_pci_device() -> tuple[str | None, str | None]:
+        """Scan PCI sysfs for an NVIDIA (0x10de) display/3D controller."""
+        if not _PCI_DEVICES_ROOT.exists():
+            return None, None
+        for dev in sorted(_PCI_DEVICES_ROOT.iterdir()):
+            if read_text(dev / "vendor") != "0x10de":
+                continue
+            cls_txt = read_text(dev / "class") or ""
+            if cls_txt.startswith("0x03"):
+                rt_status = read_text(dev / "power" / "runtime_status")
+                return dev.name, rt_status
+        return None, None
+
+    def get_persistence_mode(self) -> bool | None:
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib or not hasattr(nv.lib, "nvmlDeviceGetPersistenceMode"):
+                return None
+            mode = ctypes.c_uint()
+            if nv.lib.nvmlDeviceGetPersistenceMode(nv.dev, ctypes.byref(mode)) == NVML_SUCCESS:
+                return bool(mode.value)
+        return None
+
+    def set_persistence_mode(self, enabled: bool) -> bool:
+        val = 1 if enabled else 0
+        with _NvmlSession() as nv:
+            if nv.ok and nv.lib and hasattr(nv.lib, "nvmlDeviceSetPersistenceMode"):
+                rc = nv.lib.nvmlDeviceSetPersistenceMode(nv.dev, ctypes.c_uint(val))
+                if rc == NVML_SUCCESS:
+                    return enabled
+                if rc != NVML_ERROR_NOT_SUPPORTED:
+                    _check_nvml_rc(rc, "SetPersistenceMode")
+        # Fallback to nvidia-smi CLI
+        res = subprocess.run(
+            ["nvidia-smi", "-pm", str(val)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            if "permission" in err.lower() or "insufficient" in err.lower() or "root" in err.lower():
+                raise HardwarePermissionError(
+                    "NVIDIA persistence mode requires root privileges. Run legionctld service or use sudo."
+                )
+            raise RuntimeError(f"nvidia-smi -pm {val} failed: {err}")
+        return enabled
+
+    def get_compute_mode(self) -> str | None:
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib or not hasattr(nv.lib, "nvmlDeviceGetComputeMode"):
+                return None
+            mode = ctypes.c_uint()
+            if nv.lib.nvmlDeviceGetComputeMode(nv.dev, ctypes.byref(mode)) == NVML_SUCCESS:
+                return COMPUTE_MODE_NAMES.get(int(mode.value), str(mode.value))
+        return None
+
+    def set_compute_mode(self, mode: str) -> str:
+        key = mode.strip().lower()
+        if key not in COMPUTE_MODE_MAP:
+            raise ValueError(f"Unknown compute mode '{mode}'. Valid: default, exclusive, prohibited")
+        code = COMPUTE_MODE_MAP[key]
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                raise HardwareUnsupportedError("NVIDIA NVML not available")
+            if not hasattr(nv.lib, "nvmlDeviceSetComputeMode"):
+                raise HardwareUnsupportedError("Driver does not export nvmlDeviceSetComputeMode")
+            rc = nv.lib.nvmlDeviceSetComputeMode(nv.dev, ctypes.c_uint(code))
+            _check_nvml_rc(rc, "SetComputeMode")
+        return COMPUTE_MODE_NAMES[code]
+
+    def set_locked_gpu_clocks(self, min_mhz: int, max_mhz: int) -> tuple[int, int]:
+        mn, mx = int(min_mhz), int(max_mhz)
+        if mn < 0 or mx < mn:
+            raise ValueError(f"Invalid GPU clock range [{mn}..{mx}] MHz")
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                raise HardwareUnsupportedError("NVIDIA NVML not available")
+            if not hasattr(nv.lib, "nvmlDeviceSetGpuLockedClocks"):
+                raise HardwareUnsupportedError("Driver does not export nvmlDeviceSetGpuLockedClocks")
+            rc = nv.lib.nvmlDeviceSetGpuLockedClocks(nv.dev, ctypes.c_uint(mn), ctypes.c_uint(mx))
+            _check_nvml_rc(rc, "SetGpuLockedClocks")
+        return mn, mx
+
+    def reset_locked_gpu_clocks(self) -> None:
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                raise HardwareUnsupportedError("NVIDIA NVML not available")
+            if not hasattr(nv.lib, "nvmlDeviceResetGpuLockedClocks"):
+                raise HardwareUnsupportedError("Driver does not export nvmlDeviceResetGpuLockedClocks")
+            rc = nv.lib.nvmlDeviceResetGpuLockedClocks(nv.dev)
+            _check_nvml_rc(rc, "ResetGpuLockedClocks")
+
+    def set_locked_mem_clocks(self, min_mhz: int, max_mhz: int) -> tuple[int, int]:
+        mn, mx = int(min_mhz), int(max_mhz)
+        if mn < 0 or mx < mn:
+            raise ValueError(f"Invalid memory clock range [{mn}..{mx}] MHz")
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                raise HardwareUnsupportedError("NVIDIA NVML not available")
+            if not hasattr(nv.lib, "nvmlDeviceSetMemoryLockedClocks"):
+                raise HardwareUnsupportedError("Driver does not export nvmlDeviceSetMemoryLockedClocks")
+            rc = nv.lib.nvmlDeviceSetMemoryLockedClocks(nv.dev, ctypes.c_uint(mn), ctypes.c_uint(mx))
+            _check_nvml_rc(rc, "SetMemoryLockedClocks")
+        return mn, mx
+
+    def reset_locked_mem_clocks(self) -> None:
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                raise HardwareUnsupportedError("NVIDIA NVML not available")
+            if not hasattr(nv.lib, "nvmlDeviceResetMemoryLockedClocks"):
+                raise HardwareUnsupportedError("Driver does not export nvmlDeviceResetMemoryLockedClocks")
+            rc = nv.lib.nvmlDeviceResetMemoryLockedClocks(nv.dev)
+            _check_nvml_rc(rc, "ResetMemoryLockedClocks")
+
+    def get_processes(self) -> list[GpuProcess]:
+        """List running GPU compute/graphics processes via nvidia-smi."""
+        procs: dict[tuple[int, str], GpuProcess] = {}
+        for kind, query in (
+            ("compute", "pid,process_name,used_memory"),
+            ("graphics", "pid,process_name,used_memory"),
+        ):
+            flag = "--query-compute-apps=" if kind == "compute" else "--query-apps="
+            try:
+                res = subprocess.run(
+                    ["nvidia-smi", f"{flag}{query}", "--format=csv,noheader,nounits"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode != 0:
+                continue
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                name = parts[1]
+                mem_mb = 0
+                if len(parts) >= 3:
+                    try:
+                        mem_mb = int(float(parts[2]))
+                    except ValueError:
+                        mem_mb = 0
+                key = (pid, kind)
+                procs[key] = GpuProcess(pid=pid, name=name, used_memory_mb=mem_mb, kind=kind)
+        return sorted(procs.values(), key=lambda p: (p.pid, p.kind))
+
+    def check_health(self) -> GpuHealthStatus:
+        """Non-waking runtime health probe suitable for watchdogs & Safe Driver Mode."""
+        bdf, rt_status = self.find_nvidia_pci_device()
+        mod_loaded = _SYS_MODULE_NVIDIA.exists()
+        if bdf is None:
+            return GpuHealthStatus(
+                ok=True,
+                pci_present=False,
+                pci_bus_id=None,
+                runtime_power_status=None,
+                module_loaded=mod_loaded,
+                error_code=None,
+                reason="No NVIDIA PCI device visible (iGPU-only MUX or absent)",
+            )
+        if rt_status == "suspended" and mod_loaded:
+            return GpuHealthStatus(
+                ok=True,
+                pci_present=True,
+                pci_bus_id=bdf,
+                runtime_power_status=rt_status,
+                module_loaded=True,
+                error_code=None,
+                reason="GPU asleep in RTD3 D3Cold",
+            )
+        if not mod_loaded:
+            return GpuHealthStatus(
+                ok=False,
+                pci_present=True,
+                pci_bus_id=bdf,
+                runtime_power_status=rt_status,
+                module_loaded=False,
+                error_code=NVML_ERROR_DRIVER_NOT_LOADED,
+                reason="nvidia kernel module is not loaded while dGPU PCI device is active",
+            )
+
+        with _NvmlSession() as nv:
+            if not nv.ok or not nv.lib:
+                return GpuHealthStatus(
+                    ok=False,
+                    pci_present=True,
+                    pci_bus_id=bdf,
+                    runtime_power_status=rt_status,
+                    module_loaded=True,
+                    error_code=NVML_ERROR_DRIVER_NOT_LOADED,
+                    reason="NVML failed to initialize or attach to NVIDIA GPU",
+                )
+            u = ctypes.c_uint()
+            rc = nv.lib.nvmlDeviceGetTemperature(nv.dev, NVML_TEMPERATURE_GPU, ctypes.byref(u))
+            if rc == NVML_SUCCESS:
+                return GpuHealthStatus(
+                    ok=True,
+                    pci_present=True,
+                    pci_bus_id=bdf,
+                    runtime_power_status=rt_status,
+                    module_loaded=True,
+                    error_code=None,
+                    reason="NVML healthy",
+                )
+            fatal_msgs = {
+                NVML_ERROR_DRIVER_NOT_LOADED: "NVIDIA driver not loaded (NVML error 9)",
+                NVML_ERROR_GPU_IS_LOST: "NVIDIA GPU has fallen off the PCIe bus (NVML_ERROR_GPU_IS_LOST)",
+                NVML_ERROR_RESET_REQUIRED: "NVIDIA GPU requires a reset (NVML_ERROR_RESET_REQUIRED)",
+            }
+            return GpuHealthStatus(
+                ok=False,
+                pci_present=True,
+                pci_bus_id=bdf,
+                runtime_power_status=rt_status,
+                module_loaded=True,
+                error_code=int(rc),
+                reason=fatal_msgs.get(int(rc), f"NVML temperature probe failed with code {rc}"),
+            )

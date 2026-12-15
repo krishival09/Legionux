@@ -16,9 +16,10 @@ from legionctl import installer
 from legionctl.cli import main as cli_main
 from legionctl.client import LegionClient
 from legionctl.config import FanCurveConfig, FanCurvePoint, LegionConfig
-from legionctl.core import sysfs
+from legionctl.core import nvidia_driver, sysfs
 from legionctl.core.fan_curve import FanCurveEngine
 from legionctl.core.gpu import GpuStatus
+from legionctl.core.nvidia_driver import NvidiaDriverController, SafeModeState
 from legionctl.core.power_fan import FanChannelStatus, PowerFanStatus, PowerLimitAttr
 from legionctl.core.system_ctrl import SystemStatus
 from legionctl.core.telemetry import SystemSnapshot
@@ -277,6 +278,182 @@ class InstallerTests(unittest.TestCase):
                     self.assertTrue(c4.needed)
 
 
+class NvidiaDriverTests(unittest.TestCase):
+    def test_blackwell_requires_open_and_branch_parsing(self) -> None:
+        policy_txt = (
+            "nvidia-driver-620-open:\n"
+            "  Installed: 620.73.04-0ubuntu0.26.04.1\n"
+            "  Candidate: 620.73.04-0ubuntu0.26.04.1\n"
+            "  Version table:\n"
+            " *** 620.73.04-0ubuntu0.26.04.1 500\n"
+            "        500 http://in.archive.ubuntu.com/ubuntu resolute-updates/restricted amd64 Packages\n"
+            "nvidia-driver-595-open:\n"
+            "  Installed: (none)\n"
+            "  Candidate: 595.112.07-0ubuntu0.26.04.1\n"
+            "  Version table:\n"
+            "     595.112.07-0ubuntu0.26.04.1 500\n"
+            "     595.58.03-0ubuntu2 500\n"
+            "nvidia-driver-595:\n"
+            "  Installed: (none)\n"
+            "  Candidate: 595.112.07-0ubuntu0.26.04.1\n"
+            "  Version table:\n"
+            "     595.112.07-0ubuntu0.26.04.1 500\n"
+        )
+        parsed = NvidiaDriverController._parse_apt_policy(policy_txt)
+        self.assertEqual(parsed["nvidia-driver-620-open"]["installed"], "620.73.04-0ubuntu0.26.04.1")
+        self.assertEqual(parsed["nvidia-driver-595-open"]["versions"], ["595.112.07-0ubuntu0.26.04.1", "595.58.03-0ubuntu2"])
+
+        ctl = NvidiaDriverController()
+        with mock.patch("legionctl.core.nvidia_driver.os.geteuid", return_value=0), mock.patch(
+            "legionctl.core.nvidia_driver.shutil.which", return_value="/usr/bin/apt-get"
+        ), mock.patch(
+            "legionctl.core.nvidia_driver._stream_cmd", return_value=(0, "")
+        ), mock.patch.object(
+            ctl, "_get_installed_nvidia_packages", return_value={"nvidia-driver-620-open": "620.73.04"}
+        ), mock.patch.object(
+            ctl, "list_branches", return_value=[]
+        ), mock.patch.object(
+            ctl, "requires_open_kernel", return_value=True
+        ):
+            with self.assertRaises(HardwarePolicyError):
+                ctl.install_or_update("595")
+
+    def test_modprobe_dropin_safe_mode_and_boot_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hist_path = root / "nvidia-history.json"
+            sm_path = root / "nvidia-safe-mode.json"
+            mp_path = root / "99-legionctl-nvidia.conf"
+            bl_path = root / "99-legionctl-nvidia-safemode.conf"
+            guard_log = root / "guard.log"
+            sys_mod = root / "sys_module_nvidia"
+            proc_ver = root / "proc_nvidia_version"
+
+            ctl = NvidiaDriverController()
+            ctl.gpu.find_nvidia_pci_device = mock.Mock(return_value=("0000:01:00.0", "active"))
+
+            with mock.patch.object(nvidia_driver, "HISTORY_PATH", hist_path), mock.patch.object(
+                nvidia_driver, "SAFE_MODE_STATE_PATH", sm_path
+            ), mock.patch.object(
+                nvidia_driver, "MODPROBE_DROPIN_PATH", mp_path
+            ), mock.patch.object(
+                nvidia_driver, "SAFEMODE_BLACKLIST_PATH", bl_path
+            ), mock.patch.object(
+                nvidia_driver, "GUARD_LOG_PATH", guard_log
+            ), mock.patch.object(
+                nvidia_driver, "SYS_MODULE_NVIDIA", sys_mod
+            ), mock.patch.object(
+                nvidia_driver, "PROC_NVIDIA_VERSION", proc_ver
+            ), mock.patch(
+                "legionctl.core.nvidia_driver.os.geteuid", return_value=0
+            ), mock.patch(
+                "legionctl.core.nvidia_driver._run_cmd", return_value=mock.Mock(returncode=0, stdout="on-demand\n", stderr="")
+            ):
+                # 1. Modprobe dropin write + parse roundtrip
+                ctl.update_modprobe_config(
+                    dynamic_power_management="s0ix",
+                    dynamic_power_vram_threshold=256,
+                    enable_s0ix=True,
+                    enable_rebar=True,
+                    drm_modeset=True,
+                    drm_fbdev=True,
+                    update_initramfs=False,
+                )
+                parsed_mp = ctl.get_modprobe_config()
+                self.assertEqual(parsed_mp.dynamic_power_management, 3)
+                self.assertEqual(parsed_mp.dynamic_power_vram_threshold, 256)
+                self.assertTrue(parsed_mp.enable_s0ix)
+                self.assertTrue(parsed_mp.enable_rebar)
+                self.assertTrue(parsed_mp.drm_modeset)
+
+                # 2. Boot guard detects missing nvidia module + fatal crash -> engages Safe Mode!
+                with mock.patch.object(
+                    ctl, "_detect_installed_driver_pkg", return_value=("nvidia-driver-620-open", "620-open", "620.73.04")
+                ), mock.patch.object(
+                    ctl, "detect_kernel_crash_events", return_value=["Fatal NVIDIA Xid hardware/driver fault: Xid 79"]
+                ), mock.patch(
+                    "legionctl.core.nvidia_driver.find_ext_module", return_value=None
+                ):
+                    guard_res = ctl.run_boot_guard(dry_run=False)
+                    self.assertEqual(guard_res["status"], "engaged_safe_mode")
+                    self.assertTrue(bl_path.exists())
+                    self.assertIn("blacklist nvidia", bl_path.read_text(encoding="utf-8"))
+                    sm_state = ctl.get_safe_mode_state()
+                    self.assertTrue(sm_state.safe_mode_active)
+                    self.assertEqual(sm_state.previous_prime_mode, "on-demand")
+
+                    # Disable Safe Mode cleanly restores PRIME & removes blacklist
+                    sm_off = ctl.disable_safe_mode(update_initramfs=False)
+                    self.assertFalse(sm_off.safe_mode_active)
+                    self.assertFalse(bl_path.exists())
+
+                # 3. Healthy boot clears pending_verification
+                sys_mod.mkdir()
+                proc_ver.write_text("NVRM version: 620.73.04\n", encoding="utf-8")
+                with mock.patch.object(
+                    ctl, "_get_installed_nvidia_packages", return_value={"nvidia-driver-620-open": "620.73.04"}
+                ):
+                    snap = ctl.snapshot_current("installed:620-open")
+                    snap.verified = False
+                    ctl.save_history([snap])
+
+                sm_pending = SafeModeState(
+                    safe_mode_active=False,
+                    watchdog_enabled=True,
+                    pending_verification={"target_package": "nvidia-driver-620-open"},
+                )
+                ctl.save_safe_mode_state(sm_pending)
+                with mock.patch.object(
+                    ctl, "_detect_installed_driver_pkg", return_value=("nvidia-driver-620-open", "620-open", "620.73.04")
+                ), mock.patch.object(
+                    ctl, "detect_kernel_crash_events", return_value=[]
+                ), mock.patch(
+                    "legionctl.core.nvidia_driver.shutil.which", return_value=None
+                ):
+                    healthy_res = ctl.run_boot_guard(dry_run=False)
+                    self.assertEqual(healthy_res["status"], "healthy")
+                    self.assertTrue(healthy_res["verified_pending"])
+                    self.assertIsNone(ctl.get_safe_mode_state().pending_verification)
+                    self.assertTrue(ctl.get_history()[-1].verified)
+
+    def test_async_daemon_nvidia_job_streaming(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "legionctld.sock"
+            with mock.patch("legionctl.daemon.load_config", return_value=LegionConfig()):
+                daemon = LegionDaemon(socket_path=str(sock_path))
+
+            def _fake_modprobe(**kwargs):
+                cb = kwargs.get("log_cb")
+                if cb:
+                    cb("step 1: writing modprobe")
+                    cb("step 2: done")
+                return {"enable_s0ix": True, "reboot_required": True}
+
+            daemon.nvidia.update_modprobe_config = mock.Mock(side_effect=_fake_modprobe)
+            with mock.patch.object(daemon, "apply_boot_settings"), mock.patch.object(
+                daemon, "_fan_curve_loop"
+            ):
+                t = threading.Thread(target=daemon.serve_forever, daemon=True)
+                t.start()
+                for _ in range(50):
+                    if sock_path.exists():
+                        break
+                    threading.Event().wait(0.02)
+                try:
+                    client = LegionClient(socket_path=str(sock_path))
+                    streamed: list[str] = []
+                    res = client.run_nvidia_job(
+                        "modprobe_update",
+                        {"enable_s0ix": True, "update_initramfs": False},
+                        on_line=streamed.append,
+                    )
+                    self.assertEqual(res["state"], "ok")
+                    self.assertTrue(any("step 1" in line for line in streamed))
+                finally:
+                    daemon._stop_event.set()
+                    t.join(timeout=3.0)
+
+
 class CliSmokeTests(unittest.TestCase):
     def test_new_cli_commands_help_and_json_status(self) -> None:
         runner = CliRunner()
@@ -290,6 +467,12 @@ class CliSmokeTests(unittest.TestCase):
             ["fan", "curve", "--help"],
             ["cpu", "pl", "--help"],
             ["system", "flip-to-start", "--help"],
+            ["nvidia", "--help"],
+            ["nvidia", "status", "--help"],
+            ["nvidia", "update", "--help"],
+            ["nvidia", "rollback", "--help"],
+            ["nvidia", "safe-mode", "--help"],
+            ["nvidia", "guard-check", "--help"],
         ):
             res = runner.invoke(cli_main, args)
             self.assertEqual(res.exit_code, 0, f"failed args={args}: {res.output}")

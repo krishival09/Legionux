@@ -79,11 +79,22 @@ legionctl cpu pl --pl1 65 --pl2 85 --pl3 105 --apu-sppt 85 --cross-load 100
 legionctl gpu power 115
 legionctl gpu oc --core 150 --mem 200
 legionctl gpu mode dgpu
+legionctl nvidia status
+legionctl nvidia list
+legionctl nvidia update            # Safe Ubuntu official-repo update with pre-change snapshot
+legionctl nvidia rollback          # Roll back to previous snapshot/branch
+legionctl nvidia safe-mode on      # Switch to iGPU fallback (blacklists NVIDIA modules)
+legionctl nvidia s0ix on           # Persistent S0ix modern standby / RTD3 / ReBAR settings
 legionctl display hdr on
 legionctl display overdrive on
 legionctl battery rapid
 legionctl system flip-to-start on
 ```
+
+## Safe Driver Mode (Crash Recovery -> iGPU Fallback)
+- **Early-boot guard (`legionctl-nvidia-guard.service`):** Runs automatically before GDM (`display-manager.service`) on every boot. If a driver fails to initialize or fatal kernel faults (`Xid 79`, `GPU has fallen off the bus`, `RmInitAdapter failed`, Secure Boot rejection) are detected, it automatically blacklists NVIDIA modules (`/etc/modprobe.d/99-legionctl-nvidia-safemode.conf`), sets `prime-select intel`, resets WMI MUX off `dgpu-only`, and lets Ubuntu boot cleanly on the AMD iGPU.
+- **Runtime watchdog (`legionctld`):** Periodically verifies active dGPU health without waking RTD3-suspended GPUs, engaging Safe Mode automatically on repeated fatal NVML/PCIe failures.
+- **Recovery:** Run `legionctl nvidia rollback` to restore your prior working Ubuntu `-open` driver, or `legionctl nvidia safe-mode off` to re-enable NVIDIA.
 
 ## GUI Integration (Built for Your Future GUI)
 Your future GTK4 / Qt / Electron / Tauri GUI can talk directly to either:

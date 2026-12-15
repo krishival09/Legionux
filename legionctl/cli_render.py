@@ -6,6 +6,13 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from legionctl.core.gpu import GpuProcess
+from legionctl.core.nvidia_driver import (
+    DriverBranch,
+    DriverHistoryEntry,
+    NvidiaDriverController,
+    NvidiaDriverStatus,
+)
 from legionctl.core.telemetry import SystemSnapshot
 
 
@@ -28,6 +35,17 @@ def render_status(console: Console, snap: SystemSnapshot, daemon_connected: bool
         f"[bold cyan]Ext Kmod:[/] {'[green]loaded[/]' if pf.ext_module_loaded else '[yellow]not loaded[/]'}"
     )
     console.print(Panel(hdr_line, title="[bold white]LegionCtl Hardware Status[/]", border_style="cyan"))
+
+    sm = NvidiaDriverController().get_safe_mode_state()
+    if sm.safe_mode_active:
+        console.print(
+            Panel(
+                f"[bold red]SAFE DRIVER MODE ACTIVE (iGPU Fallback)[/]\n"
+                f"Reason: {sm.safe_mode_reason or 'NVIDIA crash recovery'}\n"
+                f"Recovery: [bold]legionctl nvidia rollback[/]  |  Restore NVIDIA: [bold]legionctl nvidia safe-mode off[/]",
+                border_style="red",
+            )
+        )
 
     # Thermal & Fans table
     t_pf = Table(title="Thermal, CPU & Fans", expand=True)
@@ -134,3 +152,134 @@ def render_status(console: Console, snap: SystemSnapshot, daemon_connected: bool
         f"Win-Key Lock: {fmt_bool(sys_st.win_key_lock)}  |  Touchpad Lock: {fmt_bool(sys_st.touchpad_lock)}  |  Flip-to-Start: {fmt_bool(sys_st.flip_to_start)}",
     )
     console.print(t_sys)
+
+
+def render_nvidia_status(console: Console, st: NvidiaDriverStatus) -> None:
+    """Render comprehensive NVIDIA driver, Safe Mode, and runtime/kernel settings."""
+    sm = st.safe_mode
+    if sm.safe_mode_active:
+        console.print(
+            Panel(
+                f"[bold red]SAFE DRIVER MODE IS ACTIVE (Running on iGPU Fallback)[/]\n"
+                f"Reason: {sm.safe_mode_reason or 'Unknown'} ({sm.activated_at or ''})\n"
+                f"Next steps: [bold]legionctl nvidia rollback[/] or [bold]legionctl nvidia safe-mode off[/]",
+                title="[bold red]Crash Recovery[/]",
+                border_style="red",
+            )
+        )
+
+    hdr = (
+        f"[bold cyan]Package:[/] {st.installed_package or 'none'} ({st.installed_version or 'n/a'})  |  "
+        f"[bold cyan]Loaded:[/] {st.loaded_version or '[yellow]not loaded[/]'} ({st.module_type})  |  "
+        f"[bold cyan]Blackwell -open Req:[/] {'Yes' if st.requires_open_kernel else 'No'}  |  "
+        f"[bold cyan]Reboot Needed:[/] {'[yellow]YES[/]' if st.reboot_required else '[green]No[/]'}"
+    )
+    console.print(Panel(hdr, title="[bold white]LegionCtl NVIDIA Driver Status[/]", border_style="green"))
+
+    t_drv = Table(title="Driver Lifecycle, Repos & Safe Mode", expand=True)
+    t_drv.add_column("Item", style="bold")
+    t_drv.add_column("State")
+    t_drv.add_column("Details", style="dim")
+
+    upd_s = f"[yellow]Update -> {st.candidate_version or st.latest_branch}[/]" if st.update_available else "[green]Up to date[/]"
+    t_drv.add_row("Installed Branch", str(st.installed_branch or "none"), f"Repo: Ubuntu Official ({upd_s})")
+    t_drv.add_row("APT Hold (Pin)", f"[yellow]{len(st.held_packages)} held[/]" if st.held_packages else "[dim]Unheld[/]", ", ".join(st.held_packages[:4]))
+    t_drv.add_row("Secure Boot", fmt_bool(st.secure_boot_enabled), "Ubuntu HWE prebuilt signed modules")
+    t_drv.add_row("Safe Driver Mode", "[bold red]ACTIVE (iGPU)[/]" if sm.safe_mode_active else "[green]Normal[/]", f"Watchdog: {'ON' if sm.watchdog_enabled else 'OFF'}")
+    t_drv.add_row("Rollback Snapshots", str(st.history_count), f"Last rollback target: {st.last_rollback_target or 'n/a'}")
+    console.print(t_drv)
+
+    t_set = Table(title="Runtime & Persistent Kernel Module Settings", expand=True)
+    t_set.add_column("Setting", style="bold")
+    t_set.add_column("Current / Live")
+    t_set.add_column("Configured Drop-in (Reboot)", style="dim")
+
+    mp = st.configured_modprobe
+    t_set.add_row("PRIME Profile", str(st.prime_mode or "n/a"), "on-demand | nvidia | intel")
+    t_set.add_row("Notebook Dynamic Boost", f"enabled={fmt_bool(st.dynamic_boost_enabled)} active={fmt_bool(st.dynamic_boost_active)}", "nvidia-powerd.service")
+    t_set.add_row("Persistence / Compute Mode", f"{fmt_bool(st.persistence_mode)} / {st.compute_mode or 'n/a'}", "Immediate NVML")
+    t_set.add_row(
+        "Runtime D3 (RTD3)",
+        str(st.rtd3_status or f"val={st.live_params.get('DynamicPowerManagement', 'n/a')}"),
+        f"mode={mp.dynamic_power_management if mp.dynamic_power_management is not None else 'default'} vram={mp.dynamic_power_vram_threshold if mp.dynamic_power_vram_threshold is not None else 'default'}MB",
+    )
+    t_set.add_row(
+        "S0ix Modern Standby",
+        f"{st.s0ix_status or 'n/a'} (supported={st.s0ix_supported})",
+        fmt_bool(mp.enable_s0ix) if mp.enable_s0ix is not None else "default",
+    )
+    t_set.add_row(
+        "PCIe Resizable BAR",
+        fmt_bool(bool(st.live_params["EnableResizableBar"])) if "EnableResizableBar" in st.live_params else "n/a",
+        fmt_bool(mp.enable_rebar) if mp.enable_rebar is not None else "default",
+    )
+    t_set.add_row(
+        "Preserve VRAM on Suspend",
+        fmt_bool(bool(st.live_params["PreserveVideoMemoryAllocations"])) if "PreserveVideoMemoryAllocations" in st.live_params else "n/a",
+        fmt_bool(mp.preserve_vram) if mp.preserve_vram is not None else "default",
+    )
+    t_set.add_row(
+        "nvidia_drm modeset / fbdev",
+        f"modeset={st.drm_params.get('modeset')} fbdev={st.drm_params.get('fbdev')}",
+        f"modeset={mp.drm_modeset} fbdev={mp.drm_fbdev}",
+    )
+    console.print(t_set)
+
+
+def render_nvidia_branches(console: Console, branches: list[DriverBranch]) -> None:
+    t = Table(title="Ubuntu Official NVIDIA Driver Branches", expand=True)
+    t.add_column("Branch", style="bold")
+    t.add_column("Type")
+    t.add_column("Candidate Version")
+    t.add_column("Status")
+    t.add_column("Kernel Modules / Notes", style="dim")
+    for b in branches:
+        tags = []
+        if b.installed:
+            tags.append("[bold green]INSTALLED[/]")
+        if b.recommended:
+            tags.append("[cyan]recommended[/]")
+        if not b.compatible:
+            tags.append("[red]incompatible[/]")
+        t.add_row(
+            b.branch,
+            "open" if b.is_open else "proprietary",
+            b.candidate_version or b.installed_version or "n/a",
+            ", ".join(tags) or "available",
+            b.kmod_package or b.note or "",
+        )
+    console.print(t)
+
+
+def render_nvidia_history(console: Console, entries: list[DriverHistoryEntry]) -> None:
+    t = Table(title="NVIDIA Driver Snapshot History", expand=True)
+    t.add_column("ID", style="bold")
+    t.add_column("Timestamp")
+    t.add_column("Action")
+    t.add_column("Branch / Version")
+    t.add_column("Kernel / PRIME")
+    t.add_column("Verified")
+    for e in reversed(entries):
+        t.add_row(
+            f"#{e.id}",
+            e.timestamp[:19].replace("T", " "),
+            e.action,
+            f"{e.branch or '?'} ({e.version or 'n/a'})",
+            f"{e.kernel} / {e.prime_mode or '?'}",
+            "[green]YES[/]" if e.verified else "[yellow]pending[/]",
+        )
+    console.print(t)
+
+
+def render_nvidia_processes(console: Console, procs: list[GpuProcess]) -> None:
+    if not procs:
+        console.print("[dim]No active processes using the NVIDIA GPU.[/]")
+        return
+    t = Table(title="Active NVIDIA GPU Processes", expand=True)
+    t.add_column("PID", style="bold")
+    t.add_column("Kind")
+    t.add_column("Process")
+    t.add_column("VRAM (MiB)")
+    for p in procs:
+        t.add_row(str(p.pid), p.kind, p.name, str(p.used_memory_mb))
+    console.print(t)

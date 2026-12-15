@@ -126,8 +126,23 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
+cat > /etc/systemd/system/legionctl-nvidia-guard.service <<EOF
+[Unit]
+Description=LegionCtl NVIDIA Driver Boot Guard (Automatic iGPU Safe Mode Fallback)
+After=systemd-modules-load.service local-fs.target
+Before=display-manager.service gdm.service gdm3.service sddm.service lightdm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $INSTALL_ROOT/bin/legionctl nvidia guard-check
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 systemctl daemon-reload
-systemctl enable legionctld.service >> "$LOG" 2>&1
+systemctl enable legionctld.service legionctl-nvidia-guard.service >> "$LOG" 2>&1
 systemctl restart legionctld.service
 
 for _ in $(seq 1 40); do
