@@ -6,11 +6,11 @@ from dataclasses import dataclass
 
 from legionctl.core.sysfs import (
     HardwareUnsupportedError,
-    find_ac_adapter,
     find_battery,
     find_ext_module,
     find_kbd_backlight,
     find_vpc2004,
+    is_ac_online,
     read_int,
     read_text,
     write_text,
@@ -41,7 +41,6 @@ class SystemController:
         vpc = find_vpc2004()
         ext = find_ext_module()
         bat = find_battery()
-        ac = find_ac_adapter()
         kbd = find_kbd_backlight()
 
         cons_i = read_int(vpc / "conservation_mode") if vpc else None
@@ -63,13 +62,11 @@ class SystemController:
             if curr is not None and volt is not None:
                 pwr_uw = (curr * volt) // 1_000_000
 
-        ac_i = read_int(ac / "online") if ac else None
-
         return SystemStatus(
             battery_capacity_pct=read_int(bat / "capacity") if bat else None,
             battery_status=read_text(bat / "status") if bat else None,
             battery_power_w=round(pwr_uw / 1_000_000.0, 2) if pwr_uw is not None else None,
-            ac_online=None if ac_i is None else bool(ac_i),
+            ac_online=is_ac_online(),
             charge_mode=charge_mode,
             conservation_mode=cons,
             rapid_charge=rapid,

@@ -13,6 +13,8 @@ from legionctl.core.sysfs import (
     find_hwmon,
     find_lenovo_fw_attrs,
     find_platform_profile,
+    find_secondary_platform_profiles,
+    is_ac_online,
     read_int,
     read_text,
     write_text,
@@ -39,6 +41,9 @@ KERNEL_TO_FRIENDLY = {
     "max-power": "extreme",
     "custom": "custom",
 }
+
+BATTERY_ALLOWED_MODES = ("quiet", "balanced")
+AC_REQUIRED_MODES = ("performance", "extreme", "custom")
 
 # Exact 10 hardware speed steps (RPM) extracted from Legion Space SEThermalModePlugin.log.logdat
 LEGION_FAN_STEP_RPMS = [1800, 2000, 2100, 2300, 2500, 3000, 3500, 4000, 4900, 5400]
@@ -93,6 +98,7 @@ class PowerFanStatus:
     apu_sppt_limit_w: int | None
     cpu_cross_load_w: int | None
     ext_module_loaded: bool
+    ac_online: bool = True
 
 
 class PowerFanController:
@@ -124,8 +130,30 @@ class PowerFanController:
         choices_txt = read_text(self._choices_file()) or ""
         raw_choices = choices_txt.split()
         friendly_choices = [KERNEL_TO_FRIENDLY.get(c, c) for c in raw_choices]
+        if not is_ac_online():
+            friendly_choices = [m for m in friendly_choices if m in BATTERY_ALLOWED_MODES]
         friendly = KERNEL_TO_FRIENDLY.get(raw, raw) if raw else None
         return friendly, raw, friendly_choices
+
+    @staticmethod
+    def _sync_secondary_profiles(kernel_mode: str) -> None:
+        sec_map = {
+            "low-power": "low-power",
+            "balanced": "balanced",
+            "performance": "performance",
+            "max-power": "performance",
+            "custom": "performance",
+        }
+        mapped = sec_map.get(kernel_mode)
+        if not mapped:
+            return
+        for d in find_secondary_platform_profiles():
+            choices = (read_text(d / "choices") or "").split()
+            if not choices or mapped in choices:
+                try:
+                    write_text(d / "profile", mapped)
+                except Exception:
+                    pass
 
     def set_thermal_mode(self, mode: str) -> str:
         key = mode.strip().lower()
@@ -134,6 +162,13 @@ class PowerFanController:
                 f"Unknown thermal mode '{mode}'. Valid: quiet, balanced, performance, extreme, custom"
             )
         target = MODE_TO_KERNEL[key]
+        friendly_target = KERNEL_TO_FRIENDLY.get(target, target)
+        if not is_ac_online() and friendly_target in AC_REQUIRED_MODES:
+            raise HardwareUnsupportedError(
+                f"Thermal mode '{friendly_target}' is disabled on battery power. "
+                "Only 'quiet' and 'balanced' are available without AC power."
+            )
+
         choices_txt = read_text(self._choices_file()) or ""
         choices = choices_txt.split()
         if choices and target not in choices:
@@ -147,7 +182,7 @@ class PowerFanController:
             fs_path = ext / "fan_full_speed" if ext else None
             if fs_path and fs_path.exists():
                 if read_int(fs_path) == 1 or cur_mode == "custom":
-                    if cur_mode != "custom" and "custom" in choices:
+                    if is_ac_online() and cur_mode != "custom" and "custom" in choices:
                         write_text(self._profile_file(), "custom")
                     try:
                         write_text(fs_path, "0")
@@ -155,7 +190,8 @@ class PowerFanController:
                         pass
 
         write_text(self._profile_file(), target)
-        return KERNEL_TO_FRIENDLY.get(target, target)
+        self._sync_secondary_profiles(target)
+        return friendly_target
 
     def get_cpu_temp_c(self) -> float | None:
         k10 = find_hwmon("k10temp")
@@ -222,6 +258,11 @@ class PowerFanController:
             self.set_fans_auto()
             return
 
+        if not is_ac_online():
+            raise HardwareUnsupportedError(
+                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
+            )
+
         hw = find_hwmon("lenovo_wmi_other")
         ext = find_ext_module()
         has_fan_table = ext is not None and (ext / "fan_table").exists()
@@ -255,6 +296,10 @@ class PowerFanController:
                 write_text(hw / f"fan{fan_index}_target", str(rpm))
 
     def set_fan_table_steps(self, steps: list[int], ensure_custom: bool = True) -> list[int]:
+        if not is_ac_online():
+            raise HardwareUnsupportedError(
+                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
+            )
         ext = find_ext_module()
         if not ext or not (ext / "fan_table").exists():
             raise HardwareUnsupportedError(
@@ -273,9 +318,11 @@ class PowerFanController:
     def set_fans_auto(self) -> None:
         hw = find_hwmon("lenovo_wmi_other")
         ext = find_ext_module()
-        cur_mode, raw_mode, choices = self.get_thermal_mode()
+        cur_mode, raw_mode, _ = self.get_thermal_mode()
+        raw_choices = (read_text(self._choices_file()) or "").split()
+        ac_on = is_ac_online()
         if ext:
-            if cur_mode != "custom" and "custom" in choices:
+            if ac_on and cur_mode != "custom" and "custom" in raw_choices:
                 write_text(self._profile_file(), "custom")
             if (ext / "fan_full_speed").exists():
                 try:
@@ -283,8 +330,11 @@ class PowerFanController:
                 except Exception:
                     pass
             if (ext / "fan_table").exists():
-                write_text(ext / "fan_table", "auto")
-            if cur_mode != "custom" and raw_mode and raw_mode != "custom":
+                try:
+                    write_text(ext / "fan_table", "auto")
+                except Exception:
+                    pass
+            if ac_on and cur_mode != "custom" and raw_mode and raw_mode != "custom":
                 try:
                     write_text(self._profile_file(), raw_mode)
                 except Exception:
@@ -306,21 +356,27 @@ class PowerFanController:
         return None if v is None else bool(v)
 
     def set_fan_full_speed(self, enabled: bool) -> None:
+        if enabled and not is_ac_online():
+            raise HardwareUnsupportedError(
+                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
+            )
         ext = find_ext_module()
         if not ext:
             raise HardwareUnsupportedError(
                 "legion_wmi_ext kernel module not loaded. Run scripts/install-system.sh to unlock Fan Full Speed."
             )
-        cur_mode, raw_mode, choices = self.get_thermal_mode()
+        cur_mode, raw_mode, _ = self.get_thermal_mode()
+        raw_choices = (read_text(self._choices_file()) or "").split()
+        ac_on = is_ac_online()
         if enabled:
-            if cur_mode != "custom" and "custom" in choices:
+            if cur_mode != "custom" and "custom" in raw_choices:
                 write_text(self._profile_file(), "custom")
             write_text(ext / "fan_full_speed", "1")
         else:
-            if cur_mode != "custom" and "custom" in choices:
+            if ac_on and cur_mode != "custom" and "custom" in raw_choices:
                 write_text(self._profile_file(), "custom")
             write_text(ext / "fan_full_speed", "0")
-            if cur_mode != "custom" and raw_mode and raw_mode != "custom":
+            if ac_on and cur_mode != "custom" and raw_mode and raw_mode != "custom":
                 write_text(self._profile_file(), raw_mode)
 
     def get_cpu_limits(self) -> dict[str, PowerLimitAttr]:
@@ -344,6 +400,10 @@ class PowerFanController:
         return out
 
     def set_cpu_power_limit(self, attr_name: str, watts: int, ensure_custom: bool = True) -> int:
+        if not is_ac_online():
+            raise HardwareUnsupportedError(
+                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
+            )
         alias_map = {
             "pl1": "ppt_pl1_spl",
             "spl": "ppt_pl1_spl",
@@ -379,6 +439,10 @@ class PowerFanController:
         return watts
 
     def set_ext_cpu_attr(self, attr_name: str, value: int) -> None:
+        if not is_ac_online():
+            raise HardwareUnsupportedError(
+                "Custom fan speed and CPU power tuning require AC power (Custom mode is disabled on battery)."
+            )
         ext = find_ext_module()
         if not ext:
             raise HardwareUnsupportedError(
@@ -404,6 +468,7 @@ class PowerFanController:
             apu_sppt_limit_w=read_int(ext / "apu_sppt_limit") if ext else None,
             cpu_cross_load_w=read_int(ext / "cpu_cross_load") if ext else None,
             ext_module_loaded=ext is not None,
+            ac_online=is_ac_online(),
         )
 
 

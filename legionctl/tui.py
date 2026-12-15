@@ -65,8 +65,10 @@ class LegionTUI:
         sys_st = self.snap.system
         fc = self.snap.fan_curve
 
+        on_battery = sys_st.ac_online is False
+
         if self.tab == 0:
-            modes = pf.available_modes or ["quiet", "balanced", "performance", "extreme", "custom"]
+            modes = pf.available_modes or (["quiet", "balanced"] if on_battery else ["quiet", "balanced", "performance", "extreme", "custom"])
             items = [
                 ("Thermal Mode", f"< {pf.thermal_mode or 'unknown'} >", ("cycle_mode", modes)),
                 ("Display HDR (BT2100)", "ON" if (disp and disp.hdr_enabled) else "OFF", ("toggle_hdr", None)),
@@ -75,8 +77,8 @@ class LegionTUI:
                     f"{disp.refresh_hz:g} Hz" if disp else "n/a",
                     ("cycle_hz", disp.available_refresh_rates if disp else []),
                 ),
-                ("Fan Full Speed", self._onoff(pf.fan_full_speed), ("toggle_fullspeed", None)),
-                ("Custom Fan Curve", "ON" if fc.enabled else "OFF", ("toggle_curve", None)),
+                ("Fan Full Speed", "[Disabled on Battery]" if on_battery else self._onoff(pf.fan_full_speed), ("toggle_fullspeed", None)),
+                ("Custom Fan Curve", "[Disabled on Battery]" if on_battery else ("ON" if fc.enabled else "OFF"), ("toggle_curve", None)),
                 ("Battery Charge Mode", f"< {sys_st.charge_mode} >", ("cycle_battery", None)),
                 (
                     "GPU Clock Offsets",
@@ -87,20 +89,22 @@ class LegionTUI:
             return items
 
         if self.tab == 1:
-            modes = pf.available_modes or ["quiet", "balanced", "performance", "extreme", "custom"]
+            modes = pf.available_modes or (["quiet", "balanced"] if on_battery else ["quiet", "balanced", "performance", "extreme", "custom"])
             items: list[tuple[str, str, Any]] = [
                 ("Thermal Mode", f"< {pf.thermal_mode or 'unknown'} >", ("cycle_mode", modes)),
-                ("Fan Full Speed (WMI)", self._onoff(pf.fan_full_speed), ("toggle_fullspeed", None)),
+                ("Fan Full Speed (WMI)", "[Disabled on Battery]" if on_battery else self._onoff(pf.fan_full_speed), ("toggle_fullspeed", None)),
                 ("Return All Fans to Auto", "[Enter to reset]", ("fans_auto", None)),
             ]
             for f in pf.fans:
                 tgt = f"Auto ({f.rpm} RPM)" if not f.target_rpm else f"{f.target_rpm} RPM (now {f.rpm})"
-                items.append((f"{f.label} Manual Target", f"< {tgt} >", ("fan_rpm", f.index)))
+                val_s = "[Disabled on Battery]" if on_battery else f"< {tgt} >"
+                items.append((f"{f.label} Manual Target", val_s, ("fan_rpm", f.index)))
             for key in ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"):
                 if key in pf.cpu_limits:
                     a = pf.cpu_limits[key]
-                    items.append((f"CPU {key.upper()} ({a.min_w}..{a.max_w}W)", f"< {a.current_w} W >", ("cpu_pl", key)))
-            items.append(("Custom Fan Curve Daemon", "ENABLED" if fc.enabled else "DISABLED", ("toggle_curve", None)))
+                    val_s = "[Disabled on Battery]" if on_battery else f"< {a.current_w} W >"
+                    items.append((f"CPU {key.upper()} ({a.min_w}..{a.max_w}W)", val_s, ("cpu_pl", key)))
+            items.append(("Custom Fan Curve Daemon", "[Disabled on Battery]" if on_battery else ("ENABLED" if fc.enabled else "DISABLED"), ("toggle_curve", None)))
             for idx, pt in enumerate(fc.cpu_points):
                 items.append((f"  CPU Curve Pt {idx+1} ({pt.temp_c}°C)", f"< {pt.rpm} RPM >", ("curve_pt", ("cpu", idx))))
             for idx, pt in enumerate(fc.gpu_points):

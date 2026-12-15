@@ -67,6 +67,17 @@ def find_platform_profile(preferred_name: str = "lenovo-wmi-gamezone") -> Path |
     return None
 
 
+def find_secondary_platform_profiles(primary_name: str = "lenovo-wmi-gamezone") -> list[Path]:
+    root = Path("/sys/class/platform-profile")
+    if not root.exists():
+        return []
+    return [
+        d
+        for d in sorted(root.iterdir())
+        if read_text(d / "name") != primary_name and (d / "profile").exists()
+    ]
+
+
 def find_lenovo_fw_attrs() -> Path | None:
     root = Path("/sys/class/firmware-attributes")
     if not root.exists():
@@ -117,3 +128,15 @@ def find_ac_adapter() -> Path | None:
         if read_text(d / "type") == "Mains":
             return d
     return None
+
+
+def is_ac_online() -> bool:
+    root = Path("/sys/class/power_supply")
+    if not root.exists():
+        return True
+    supplies = [
+        d for d in sorted(root.iterdir()) if read_text(d / "type") in ("Mains", "USB")
+    ]
+    if not supplies:
+        return True
+    return any(read_int(d / "online") == 1 for d in supplies)

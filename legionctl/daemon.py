@@ -22,7 +22,12 @@ from legionctl.config import (
 )
 from legionctl.core.display import DisplayController
 from legionctl.core.gpu import GpuController
-from legionctl.core.power_fan import FanCurveEngine, PowerFanController
+from legionctl.core.power_fan import (
+    BATTERY_ALLOWED_MODES,
+    FanCurveEngine,
+    PowerFanController,
+)
+from legionctl.core.sysfs import HardwareUnsupportedError, is_ac_online
 from legionctl.core.system_ctrl import SystemController
 from legionctl.core.telemetry import collect_snapshot
 
@@ -45,6 +50,8 @@ class LegionDaemon:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._last_curve_targets: dict[str, Any] = {}
+        self._user_full_speed = False
+        self._last_ac_online: bool | None = None
 
     def apply_boot_settings(self) -> None:
         with self._lock:
@@ -70,7 +77,25 @@ class LegionDaemon:
             with self._lock:
                 enabled = self.cfg.fan_curve.enabled
                 interval = max(0.5, float(self.cfg.fan_curve.poll_interval_s))
-                if enabled:
+                ac_now = is_ac_online()
+
+                if self._last_ac_online is False and ac_now:
+                    if not self._user_full_speed:
+                        try:
+                            self.pf.set_fan_full_speed(False)
+                        except Exception as exc:
+                            print(f"[legionctld] AC plug-in clear fullspeed warning: {exc}", flush=True)
+                elif self._last_ac_online is True and not ac_now:
+                    try:
+                        cur_mode, _, _ = self.pf.get_thermal_mode()
+                        if cur_mode not in BATTERY_ALLOWED_MODES:
+                            self.pf.set_thermal_mode("balanced")
+                    except Exception as exc:
+                        print(f"[legionctld] battery fallback warning: {exc}", flush=True)
+
+                self._last_ac_online = ac_now
+
+                if enabled and ac_now:
                     try:
                         cpu_t = self.pf.get_cpu_temp_c()
                         gpu_t = self.gpu.get_status().temp_c
@@ -95,6 +120,7 @@ class LegionDaemon:
                 return snap
             if method == "set_thermal_mode":
                 mode = self.pf.set_thermal_mode(str(params["mode"]))
+                self._user_full_speed = False
                 if mode != "custom" and self.cfg.fan_curve.enabled:
                     self.cfg.fan_curve.enabled = False
                     save_config(self.cfg)
@@ -106,10 +132,12 @@ class LegionDaemon:
                 fan_idx = int(params["fan_index"])
                 rpm = int(params["rpm"])
                 self.pf.set_fan_target(fan_idx, rpm, ensure_custom=True)
+                self._user_full_speed = False
                 return {"fan_index": fan_idx, "rpm": rpm}
             if method == "set_fans_auto":
                 self.cfg.fan_curve.enabled = False
                 save_config(self.cfg)
+                self._user_full_speed = False
                 self.pf.set_fans_auto()
                 return {"auto": True}
             if method == "set_fan_full_speed":
@@ -118,8 +146,13 @@ class LegionDaemon:
                     self.cfg.fan_curve.enabled = False
                     save_config(self.cfg)
                 self.pf.set_fan_full_speed(en)
+                self._user_full_speed = en
                 return {"fan_full_speed": en}
             if method == "set_fan_curve":
+                if params.get("enabled") is True and not is_ac_online():
+                    raise HardwareUnsupportedError(
+                        "Custom fan curve requires AC power (Custom mode is disabled on battery)."
+                    )
                 if "enabled" in params:
                     self.cfg.fan_curve.enabled = bool(params["enabled"])
                 if "hysteresis_c" in params:
