@@ -35,10 +35,7 @@ fi
 
 echo "[2/4] Ensuring legion_wmi_ext.ko is built and installed for kernel $KVER..."
 if [[ ! -f "$MOD_PATH" ]]; then
-  make -C "$PROJECT_DIR/kmod"
-  chown -R "$TARGET_USER:$TARGET_GROUP" "$PROJECT_DIR/kmod"
-  mkdir -p "$MOD_DIR"
-  install -m 644 "$PROJECT_DIR/kmod/legion_wmi_ext.ko" "$MOD_PATH"
+  "$SCRIPT_DIR/build-kmod.sh" "$KVER" --force
 fi
 
 echo "[3/4] Signing $MOD_PATH..."

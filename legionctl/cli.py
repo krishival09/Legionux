@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Callable
 
@@ -18,6 +19,7 @@ from legionctl.errors import (
     HardwarePolicyError,
     HardwareUnsupportedError,
 )
+from legionctl.installer import INSTALL_ROOT, check_install, run_install, wait_for_daemon
 
 console = Console()
 
@@ -67,13 +69,56 @@ def _run_action(fn: Callable[[], None]) -> None:
         sys.exit(1)
 
 
+def _ensure_installed_interactive(no_update: bool, reexec_args: list[str]) -> None:
+    if no_update or os.environ.get("LEGIONCTL_NO_UPDATE") == "1":
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+
+    chk = check_install()
+    if not chk.needed:
+        return
+    if chk.source_dir is None:
+        console.print("[yellow]LegionCtl source directory not found; skipping auto-update.[/]")
+        return
+
+    console.print(
+        f"[cyan]LegionCtl:[/] Updating system service & kernel module ({'; '.join(chk.reasons)})..."
+    )
+    rc = run_install(chk.source_dir, quiet=True)
+    if rc == 0:
+        wait_for_daemon(timeout_s=8.0)
+        installed_bin = INSTALL_ROOT / "bin" / "legionctl"
+        if installed_bin.exists():
+            os.execv(
+                sys.executable,
+                [sys.executable, str(installed_bin), "--no-update", *reexec_args],
+            )
+    else:
+        console.print(
+            f"[yellow]Update skipped or incomplete (exit {rc}); continuing in current mode.[/]"
+        )
+
+
 @click.group(invoke_without_command=True)
 @click.version_option(__version__, prog_name="legionctl")
+@click.option(
+    "--no-update",
+    is_flag=True,
+    help="Skip automatic install/update check before launching TUI.",
+)
 @click.pass_context
-def main(ctx: click.Context) -> None:
+def main(ctx: click.Context, no_update: bool) -> None:
     """Lenovo Legion hardware control suite for Ubuntu (fans, power, GPU, HDR)."""
+    ctx.ensure_object(dict)["no_update"] = no_update
     if ctx.invoked_subcommand is None:
-        click.echo(ctx.get_help())
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            _ensure_installed_interactive(no_update, reexec_args=[])
+            from legionctl.tui import run_tui
+
+            run_tui()
+        else:
+            click.echo(ctx.get_help())
 
 
 @main.command()
@@ -449,11 +494,41 @@ def daemon(socket_path: str, socket_group: str | None) -> None:
 
 
 @main.command()
-def tui() -> None:
+@click.pass_context
+def tui(ctx: click.Context) -> None:
     """Launch the interactive LegionCtl TUI dashboard."""
+    no_update = bool((ctx.obj or {}).get("no_update", False))
+    _ensure_installed_interactive(no_update, reexec_args=["tui"])
     from legionctl.tui import run_tui
 
     run_tui()
+
+
+@main.command("update")
+@click.option("--verbose", is_flag=True, help="Show detailed build and installation output.")
+def update_cmd(verbose: bool) -> None:
+    """Install or update /opt/legionctl, legion_wmi_ext.ko, hooks, and legionctld."""
+    chk = check_install()
+    if chk.source_dir is None:
+        raise click.ClickException(
+            "LegionCtl source directory not found. Set LEGIONCTL_SOURCE=/path/to/LegionCtl."
+        )
+    if chk.reasons:
+        console.print(f"[cyan]LegionCtl:[/] {', '.join(chk.reasons)}")
+    else:
+        console.print("[cyan]LegionCtl:[/] Re-running install check/sync...")
+    rc = run_install(chk.source_dir, quiet=not verbose)
+    if rc == 0:
+        wait_for_daemon(timeout_s=8.0)
+    sys.exit(rc)
+
+
+@main.command("help")
+@click.pass_context
+def help_cmd(ctx: click.Context) -> None:
+    """Show CLI help message."""
+    if ctx.parent is not None:
+        click.echo(ctx.parent.get_help())
 
 
 if __name__ == "__main__":

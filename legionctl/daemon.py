@@ -29,6 +29,7 @@ from legionctl.core.sysfs import is_ac_online
 from legionctl.core.system_ctrl import SystemController
 from legionctl.core.telemetry import collect_snapshot
 from legionctl.errors import HardwarePolicyError
+from legionctl.installer import project_root, source_fingerprint
 
 
 class LegionDaemon:
@@ -51,6 +52,7 @@ class LegionDaemon:
         self._last_curve_targets: dict[str, Any] = {}
         self._user_full_speed = False
         self._last_ac_online: bool | None = None
+        self.fingerprint = source_fingerprint(project_root())
 
     def apply_boot_settings(self) -> None:
         with self._lock:
@@ -122,7 +124,13 @@ class LegionDaemon:
     def dispatch(self, method: str, params: dict[str, Any]) -> Any:
         with self._lock:
             if method == "ping":
-                return {"pong": True, "pid": os.getpid(), "euid": os.geteuid()}
+                return {
+                    "pong": True,
+                    "pid": os.getpid(),
+                    "euid": os.geteuid(),
+                    "fingerprint": self.fingerprint,
+                    "root": str(project_root()),
+                }
             if method == "get_status":
                 snap = collect_snapshot(include_display=False).to_dict()
                 snap["daemon"] = {

@@ -32,17 +32,28 @@ Built from reverse-engineering **Lenovo Legion Space (`v2.1.11.33`)**, **Lenovo 
 
 ## Quick Start
 
-### 1. Run Immediately (No Root Required for Telemetry & HDR/Refresh Rate/VRR)
+### 1. One-Command Launch (Auto-Installs, Updates & Opens TUI)
+Once installed once (or from a checkout), just run:
+```bash
+legionctl
+```
+When run interactively in a terminal, bare `legionctl` automatically checks whether the installed `/opt/legionctl` copy, `legionctld.service`, or `legion_wmi_ext.ko` kernel module is missing or outdated. If anything needs updating, it prompts once for `sudo` via `scripts/install-system.sh`, sets up `/etc/kernel/postinst.d/legion-wmi-ext` for automatic kernel-upgrade rebuilds, restarts `legionctld`, and opens the TUI. Every subsequent `legionctl` run launches the TUI immediately with zero prompts.
+
+- `legionctl update` (or `--verbose`) — force/inspect an install or update check
+- `legionctl --no-update` — launch the TUI without checking for updates
+- `legionctl help` — print CLI subcommand help
+
+### 2. Run Without Root (Telemetry & Display HDR/Refresh Rate/VRR Only)
 ```bash
 ./bin/legionctl status
 ./bin/legionctl display hdr toggle
 ./bin/legionctl display hz 60
 ./bin/legionctl display hz 165
-./bin/legionctl tui
+./bin/legionctl --no-update tui
 ```
 
-### 2. Enable Full Hardware Control Without `sudo` (One-Time Setup)
-This installs the companion kernel module (`legion_wmi_ext.ko`), the root background daemon (`legionctld.service`), and `/usr/local/bin/legionctl`:
+### 3. Manual / First-Time System Setup & UEFI Secure Boot
+To pre-install manually (creating `/opt/legionctl`, `legion_wmi_ext.ko`, kernel-upgrade hooks, `legionctld.service`, and `/usr/local/bin/legionctl`):
 ```bash
 sudo ./scripts/install-system.sh
 ```

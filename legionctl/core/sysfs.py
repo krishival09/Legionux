@@ -174,12 +174,13 @@ def find_ext_module() -> Path | None:
     return p if p.exists() else None
 
 
+def _probe_kbd_backlight() -> Path | None:
+    p = _SYS_ROOT / "class" / "leds" / "platform::kbd_backlight"
+    return p if p.exists() else None
+
+
 def find_kbd_backlight() -> Path | None:
-    return _cached_lookup(
-        "kbd_backlight",
-        "platform::kbd_backlight",
-        lambda: (p := _SYS_ROOT / "class" / "leds" / "platform::kbd_backlight") if p.exists() else None,
-    )
+    return _cached_lookup("kbd_backlight", "platform::kbd_backlight", _probe_kbd_backlight)
 
 
 def _probe_power_supply(supply_type: str) -> Path | None:

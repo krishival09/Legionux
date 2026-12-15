@@ -12,6 +12,7 @@ from unittest import mock
 
 from click.testing import CliRunner
 
+from legionctl import installer
 from legionctl.cli import main as cli_main
 from legionctl.client import LegionClient
 from legionctl.config import FanCurveConfig, FanCurvePoint, LegionConfig
@@ -109,6 +110,12 @@ class SysfsCacheTests(unittest.TestCase):
 
             self.assertEqual(sysfs.find_hwmon("k10temp"), hw1)
 
+            # Verify kbd backlight probe does not raise when missing or present
+            self.assertIsNone(sysfs.find_kbd_backlight())
+            kbd = root / "class" / "leds" / "platform::kbd_backlight"
+            kbd.mkdir(parents=True)
+            self.assertEqual(sysfs.find_kbd_backlight(), kbd)
+
 
 class DaemonClientRpcTests(unittest.TestCase):
     def _dummy_snapshot(self) -> SystemSnapshot:
@@ -197,11 +204,88 @@ class DaemonClientRpcTests(unittest.TestCase):
             direct_auto.assert_called_once()
 
 
+class InstallerTests(unittest.TestCase):
+    def test_source_fingerprint_tracks_edits_and_ignores_pycache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "legionctl").mkdir()
+            (root / "legionctl" / "__init__.py").write_text("__version__ = '1'\n", encoding="utf-8")
+            (root / "legionctl" / "__pycache__").mkdir()
+            (root / "legionctl" / "__pycache__" / "foo.pyc").write_bytes(b"123")
+
+            fp1 = installer.source_fingerprint(root)
+            self.assertIsNotNone(fp1)
+            (root / "legionctl" / "__pycache__" / "foo.pyc").write_bytes(b"456")
+            self.assertEqual(installer.source_fingerprint(root), fp1)
+
+            (root / "legionctl" / "__init__.py").write_text("__version__ = '2'\n", encoding="utf-8")
+            self.assertNotEqual(installer.source_fingerprint(root), fp1)
+
+    def test_check_install_detects_missing_stale_and_synced_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "legionctl").mkdir(parents=True)
+            (src / "scripts").mkdir(parents=True)
+            (src / "legionctl" / "__init__.py").write_text("__version__ = '1'\n", encoding="utf-8")
+            (src / "scripts" / "install-system.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+            state_file = root / "etc" / "install.json"
+            mods_root = root / "lib_modules"
+            kver = "7.0.0-test"
+            ko = mods_root / kver / "extra" / "legion_wmi_ext.ko"
+            ko.parent.mkdir(parents=True)
+            ko.write_bytes(b"\x00srcversion=ABC123DEF456\x00")
+
+            sys_mod = root / "sys_module"
+            sys_mod.mkdir()
+            (sys_mod / "srcversion").write_text("ABC123DEF456\n", encoding="utf-8")
+            ext_sysfs = root / "ext_sysfs"
+            ext_sysfs.mkdir()
+
+            fp = installer.source_fingerprint(src)
+            assert fp is not None
+
+            with mock.patch.object(installer, "STATE_FILE", state_file), mock.patch.object(
+                installer, "MODULES_ROOT", mods_root
+            ), mock.patch.object(installer, "SYS_MODULE_DIR", sys_mod), mock.patch.object(
+                installer, "EXT_SYSFS_DIR", ext_sysfs
+            ), mock.patch.object(
+                installer.os, "uname", return_value=mock.Mock(release=kver)
+            ), mock.patch.dict(
+                installer.os.environ, {"LEGIONCTL_SOURCE": str(src)}
+            ):
+                # 1. Missing install.json -> needed
+                c1 = installer.check_install()
+                self.assertTrue(c1.needed)
+
+                # 2. Synced state, matching ko + daemon fingerprint -> not needed
+                installer.write_install_state(str(src), kver, "loaded", path=state_file)
+                with mock.patch.object(installer, "_daemon_fingerprint", return_value=(True, fp)):
+                    c2 = installer.check_install()
+                    self.assertFalse(c2.needed, c2.reasons)
+
+                # 3. Daemon running outdated code -> needed
+                with mock.patch.object(installer, "_daemon_fingerprint", return_value=(True, "stale-fp")):
+                    c3 = installer.check_install()
+                    self.assertTrue(c3.needed)
+
+                # 4. Source code edited -> needed
+                (src / "legionctl" / "__init__.py").write_text("__version__ = '2'\n", encoding="utf-8")
+                with mock.patch.object(installer, "_daemon_fingerprint", return_value=(True, fp)):
+                    c4 = installer.check_install()
+                    self.assertTrue(c4.needed)
+
+
 class CliSmokeTests(unittest.TestCase):
     def test_new_cli_commands_help_and_json_status(self) -> None:
         runner = CliRunner()
         for args in (
+            [],
+            ["help"],
             ["--help"],
+            ["--no-update", "--help"],
+            ["update", "--help"],
             ["fan", "table", "--help"],
             ["fan", "curve", "--help"],
             ["cpu", "pl", "--help"],
